@@ -145,6 +145,7 @@ type SettingsState = {
   quotaCheckIntervalMinutes: number
   quotaCheckOn429: boolean
   quotaCheckUserAgent: string
+  mfjsSanitizeEnabled: boolean
   memberCount: number
   reservePercent: number
   externalUsageWeight: number
@@ -1388,6 +1389,18 @@ function SettingsPage({
             />
           </label>
         </div>
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.mfjsSanitizeEnabled}
+            onChange={(event) => setSettings({ ...settings, mfjsSanitizeEnabled: event.target.checked })}
+          />
+          净化工具 Schema 为 Kimi 兼容格式（MFJS）
+        </label>
+        <p className="muted-text">
+          仅在上游为 Kimi/Moonshot 时开启：把 tools 的 JSON Schema 规范化为 Moonshot Flavored JSON Schema，
+          修正裸布尔 schema、anyOf 父级 type 等会触发 400 的写法。已合法的 schema 不受影响。默认关闭。
+        </p>
         <div className="panel-heading compact-heading">
           <h2>官方额度检查</h2>
           <span>使用服务端 CODING_PLAN_API_KEY 请求官方 usage 接口。</span>

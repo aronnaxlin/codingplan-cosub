@@ -38,6 +38,7 @@ export class Store {
         quotaCheckIntervalMinutes: 0,
         quotaCheckOn429: true,
         quotaCheckUserAgent: readEnv('CODING_PLAN_QUOTA_USER_AGENT', 'QUOTA_USER_AGENT') || DEFAULT_QUOTA_USER_AGENT,
+        mfjsSanitizeEnabled: false,
         memberCount: 2,
         reservePercent: 10,
         externalUsageWeight: 1,
@@ -610,6 +611,9 @@ export class Store {
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'quotaCheckUserAgent')) {
       this.data.settings.quotaCheckUserAgent = String(patch.quotaCheckUserAgent || DEFAULT_QUOTA_USER_AGENT)
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'mfjsSanitizeEnabled')) {
+      this.data.settings.mfjsSanitizeEnabled = Boolean(patch.mfjsSanitizeEnabled)
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'memberCount')) {
       this.data.settings.memberCount = Math.max(1, Number(patch.memberCount || 1))

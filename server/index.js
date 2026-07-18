@@ -434,8 +434,10 @@ app.all('/v1/*', async (req, res) => {
       if (requestBody && normalizedPath.startsWith('/v1/messages')) {
         requestBody.messages = sanitizeMessages(requestBody.messages)
       }
-      // Strip conflicting keywords alongside $ref in tool schemas for strict upstream validators.
-      if (requestBody && Array.isArray(requestBody.tools)) {
+      // Normalize tool schemas into Moonshot Flavored JSON Schema (MFJS) for
+      // Kimi/Moonshot's strict validator. Opt-in only: the relay is
+      // provider-neutral, so this is off unless connecting to a Kimi upstream.
+      if (store.data.settings.mfjsSanitizeEnabled && requestBody && Array.isArray(requestBody.tools) && requestBody.tools.length > 0) {
         for (const tool of requestBody.tools) {
           // OpenAI Chat Completions format
           if (tool.function && tool.function.parameters) {
