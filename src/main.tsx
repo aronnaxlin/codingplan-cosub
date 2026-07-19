@@ -1,4 +1,4 @@
-import React, { FormEvent, useEffect, useMemo, useState } from 'react'
+import React, { FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
@@ -8,9 +8,11 @@ import {
   Clock,
   Copy,
   Gauge,
+  Inbox,
   KeyRound,
   Lock,
   LogOut,
+  Moon,
   PauseCircle,
   Plus,
   RefreshCw,
@@ -18,11 +20,15 @@ import {
   Save,
   Settings,
   ShieldCheck,
+  Sun,
   Trash2,
   User,
   Users
 } from 'lucide-react'
 import './styles.css'
+import { I18nProvider, useI18n, fmtCountdown, fmtDate, fmtNumber } from './i18n'
+import { ThemeProvider, useTheme } from './theme'
+import { ToastProvider, useToast } from './toast'
 
 type UserRole = 'admin' | 'user'
 
@@ -41,7 +47,6 @@ type AuthState = {
 
 type AdminPage = 'dashboard' | 'keys' | 'usage' | 'settings' | 'users'
 type UserPage = 'my-keys' | 'usage' | 'settings'
-type Page = AdminPage | UserPage
 
 type UsageWindow = {
   requests: number
@@ -229,35 +234,9 @@ function saveAuth(auth: AuthState | null) {
   else localStorage.removeItem('kcp_auth')
 }
 
-function fmtNumber(value: number) {
-  return new Intl.NumberFormat('zh-CN').format(value || 0)
-}
-
-function fmtDate(value?: string | null) {
-  if (!value) return '未使用'
-  return new Intl.DateTimeFormat('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  }).format(new Date(value))
-}
-
 function percent(used: number, limit: number) {
   if (!limit) return 0
   return Math.min(100, Math.round((used / limit) * 100))
-}
-
-function fmtCountdown(seconds: number | null): string {
-  if (seconds === null || seconds < 0) return '未知'
-  const d = Math.floor(seconds / 86400)
-  const h = Math.floor((seconds % 86400) / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  const s = seconds % 60
-  if (d > 0) return `${d}天${h}小时${m}分`
-  if (h > 0) return `${h}小时${m}分${s}秒`
-  if (m > 0) return `${m}分${s}秒`
-  return `${s}秒`
 }
 
 function healthClass(health?: string) {
@@ -273,6 +252,89 @@ function classNames(...items: Array<string | false | undefined>) {
   return items.filter(Boolean).join(' ')
 }
 
+/** Locale-bound formatters, so components don't have to thread `locale` around. */
+function useFormat() {
+  const { locale, t } = useI18n()
+  return useMemo(
+    () => ({
+      num: (value: number) => fmtNumber(locale, value),
+      date: (value?: string | null) => fmtDate(locale, value, t('common.never')),
+      countdown: (seconds: number | null) => fmtCountdown(locale, seconds, t('common.unknown'))
+    }),
+    [locale, t]
+  )
+}
+
+/**
+ * navigator.clipboard only exists in a secure context, and this panel is often
+ * served over plain http on a LAN address — so fall back to execCommand there.
+ */
+function writeClipboard(value: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    return navigator.clipboard.writeText(value)
+  }
+  return new Promise((resolve, reject) => {
+    const area = document.createElement('textarea')
+    area.value = value
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    try {
+      if (document.execCommand('copy')) resolve()
+      else reject(new Error('copy rejected'))
+    } catch (error) {
+      reject(error)
+    } finally {
+      document.body.removeChild(area)
+    }
+  })
+}
+
+/** Clipboard writes are invisible without feedback, so always confirm them. */
+function useCopy() {
+  const { toast } = useToast()
+  const { t } = useI18n()
+  return useCallback(
+    async (value: string) => {
+      try {
+        await writeClipboard(value)
+        toast(t('common.copied'))
+      } catch {
+        toast(t('common.copyFailed'), 'error')
+      }
+    },
+    [toast, t]
+  )
+}
+
+function ThemeButton() {
+  const { theme, toggleTheme } = useTheme()
+  const { t } = useI18n()
+  const label = theme === 'dark' ? t('common.toLight') : t('common.toDark')
+  return (
+    <button className="icon-toggle" onClick={toggleTheme} title={label} aria-label={label}>
+      {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+    </button>
+  )
+}
+
+function LanguageButton() {
+  const { locale, setLocale, t } = useI18n()
+  const label = t('common.switchLang')
+  return (
+    <button
+      className="icon-toggle"
+      onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
+      title={label}
+      aria-label={label}
+    >
+      {locale === 'zh' ? 'EN' : '中'}
+    </button>
+  )
+}
+
 function App() {
   const [auth, setAuth] = useState<AuthState | null>(readAuth())
 
@@ -280,14 +342,20 @@ function App() {
     return <LoginPage onLogin={setAuth} />
   }
 
-  if (auth.user.role === 'admin') {
-    return <AdminApp auth={auth} onLogout={() => { saveAuth(null); setAuth(null) }} />
+  const onLogout = () => {
+    saveAuth(null)
+    setAuth(null)
   }
 
-  return <UserApp auth={auth} onLogout={() => { saveAuth(null); setAuth(null) }} />
+  if (auth.user.role === 'admin') {
+    return <AdminApp auth={auth} onLogout={onLogout} />
+  }
+
+  return <UserApp auth={auth} onLogout={onLogout} />
 }
 
 function LoginPage({ onLogin }: { onLogin: (auth: AuthState) => void }) {
+  const { t } = useI18n()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -304,13 +372,11 @@ function LoginPage({ onLogin }: { onLogin: (auth: AuthState) => void }) {
         body: JSON.stringify({ username, password })
       })
       const data = await response.json()
-      if (!response.ok) {
-        throw new Error(data.error || '登录失败')
-      }
+      if (!response.ok) throw new Error(t('login.failed'))
       saveAuth(data)
       onLogin(data)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '登录失败')
+      setError(err instanceof Error ? err.message : t('login.failed'))
     } finally {
       setLoading(false)
     }
@@ -318,37 +384,123 @@ function LoginPage({ onLogin }: { onLogin: (auth: AuthState) => void }) {
 
   return (
     <main className="login-shell">
+      <div className="login-actions">
+        <LanguageButton />
+        <ThemeButton />
+      </div>
       <form className="login-card" onSubmit={handleSubmit}>
         <div className="brand-mark">
           <ShieldCheck size={28} />
         </div>
         <h1>coding-plan-proxy</h1>
-        <p>输入账号密码登录管理面板。</p>
+        <p>{t('login.subtitle')}</p>
         {error && <div className="notice">{error}</div>}
         <label>
-          用户名
-          <input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="admin" required />
+          {t('login.username')}
+          <input value={username} onChange={(e) => setUsername(e.target.value)} autoFocus required />
         </label>
         <label>
-          密码
+          {t('login.password')}
           <input
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="password"
             type="password"
             required
           />
         </label>
         <button className="primary-button" type="submit" disabled={loading}>
           <Lock size={16} />
-          {loading ? '登录中...' : '登录'}
+          {loading ? t('login.loading') : t('login.submit')}
         </button>
       </form>
     </main>
   )
 }
 
+function SidebarBrand({
+  subtitle,
+  collapsed,
+  onToggle
+}: {
+  subtitle: string
+  collapsed: boolean
+  onToggle: () => void
+}) {
+  const { t } = useI18n()
+  const label = collapsed ? t('common.expandSidebar') : t('common.collapseSidebar')
+  return (
+    <div className="sidebar-brand">
+      <div className="logo-box">
+        <ShieldCheck size={20} />
+      </div>
+      <div className="sidebar-brand-text">
+        <strong>coding-plan-proxy</strong>
+        <span>{subtitle}</span>
+      </div>
+      <button className="sidebar-toggle" onClick={onToggle} title={label} aria-label={label}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <polyline points={collapsed ? '9 18 15 12 9 6' : '15 18 9 12 15 6'} />
+        </svg>
+      </button>
+    </div>
+  )
+}
+
+function useSidebarState() {
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem('kcp_sidebar_collapsed') === 'true' } catch { return false }
+  })
+  const toggle = () => {
+    const next = !collapsed
+    setCollapsed(next)
+    try { localStorage.setItem('kcp_sidebar_collapsed', String(next)) } catch {}
+  }
+  return { collapsed, toggle }
+}
+
+function SidebarFooter({
+  auth,
+  loading,
+  onRefresh,
+  onLogout,
+  showRole
+}: {
+  auth: AuthState
+  loading: boolean
+  onRefresh: () => void
+  onLogout: () => void
+  showRole?: boolean
+}) {
+  const { t } = useI18n()
+  return (
+    <div className="sidebar-footer">
+      <div className="user-badge" title={auth.user.username}>
+        <User size={14} />
+        <span>{auth.user.username}</span>
+        {showRole && (
+          <span className="role-tag">
+            {auth.user.role === 'admin' ? t('users.roleAdmin') : t('users.roleUser')}
+          </span>
+        )}
+      </div>
+      <div className="sidebar-actions">
+        <button className="ghost-button" onClick={onRefresh} title={t('common.refresh')} disabled={loading}>
+          <RefreshCw size={16} className={loading ? 'spin' : ''} />
+          <span>{t('common.refresh')}</span>
+        </button>
+        <button className="ghost-button" onClick={onLogout} title={t('common.logout')}>
+          <LogOut size={14} />
+          <span>{t('common.logout')}</span>
+        </button>
+      </div>
+    </div>
+  )
+}
+
 function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) {
+  const { t } = useI18n()
+  const { toast } = useToast()
+  const copy = useCopy()
   const [page, setPage] = useState<AdminPage>('dashboard')
   const [stats, setStats] = useState<Stats | null>(null)
   const [keys, setKeys] = useState<ProxyKey[]>([])
@@ -361,9 +513,7 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
   const [newSecret, setNewSecret] = useState('')
   const [showCreate, setShowCreate] = useState(false)
   const [keyForm, setKeyForm] = useState(defaultKeyForm)
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    try { return localStorage.getItem('kcp_sidebar_collapsed') === 'true' } catch { return false }
-  })
+  const sidebar = useSidebarState()
 
   async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await fetch(path, {
@@ -399,8 +549,8 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
       setSettings(nextSettings)
       setOfficialUsage(nextStats.officialUsage)
       setUsers(nextUsers)
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '加载失败')
+    } catch {
+      setNotice(t('common.loadFailed'))
     } finally {
       setLoading(false)
     }
@@ -411,11 +561,11 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
   }, [auth.token])
 
   const nav = [
-    { id: 'dashboard' as AdminPage, label: '总览', icon: BarChart3 },
-    { id: 'keys' as AdminPage, label: 'Proxy Keys', icon: KeyRound },
-    { id: 'usage' as AdminPage, label: '审计日志', icon: Activity },
-    { id: 'settings' as AdminPage, label: '设置', icon: Settings },
-    { id: 'users' as AdminPage, label: '用户管理', icon: Users }
+    { id: 'dashboard' as AdminPage, label: t('nav.dashboard'), subtitle: t('sub.dashboard'), icon: BarChart3 },
+    { id: 'keys' as AdminPage, label: t('nav.keys'), subtitle: t('sub.keys'), icon: KeyRound },
+    { id: 'usage' as AdminPage, label: t('nav.usage'), subtitle: t('sub.usage'), icon: Activity },
+    { id: 'users' as AdminPage, label: t('nav.users'), subtitle: t('sub.users'), icon: Users },
+    { id: 'settings' as AdminPage, label: t('nav.settings'), subtitle: t('sub.settings'), icon: Settings }
   ]
 
   async function createKey(event: FormEvent) {
@@ -429,6 +579,7 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
     setNewSecret(created.secret)
     setShowCreate(false)
     setKeyForm(defaultKeyForm)
+    toast(t('keys.created'))
     await loadAll()
   }
 
@@ -437,20 +588,26 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
       method: 'PATCH',
       body: JSON.stringify(patch)
     })
+    toast(t('keys.saved'))
     await loadAll()
   }
 
   async function rotateKey(id: string) {
+    const key = keys.find((item) => item.id === id)
+    if (!confirm(t('keys.rotateConfirm', { name: key?.name || '' }))) return
     const rotated = await api<{ key: ProxyKey; secret: string }>(`/api/admin/keys/${id}/rotate`, {
       method: 'POST'
     })
     setNewSecret(rotated.secret)
+    toast(t('keys.rotated'))
     await loadAll()
   }
 
   async function deleteKey(id: string) {
-    if (!confirm('确认删除这个 proxy key？')) return
+    const key = keys.find((item) => item.id === id)
+    if (!confirm(t('keys.deleteConfirm', { name: key?.name || '' }))) return
     await api(`/api/admin/keys/${id}`, { method: 'DELETE' })
+    toast(t('keys.deleted'))
     await loadAll()
   }
 
@@ -462,12 +619,13 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
       body: JSON.stringify(settings)
     })
     setSettings(saved)
+    toast(t('set.saved'))
     await loadAll()
   }
 
   async function refreshOfficialUsage() {
     if (!settings?.quotaCheckEnabled) {
-      setNotice('官方额度检查未启用，已阻止上游请求')
+      setNotice(t('set.quotaDisabledNotice'))
       return
     }
     setNotice('')
@@ -475,14 +633,16 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
       const result = await api<OfficialUsage>('/api/admin/official-usage/refresh', { method: 'POST' })
       setOfficialUsage(result)
       await loadAll()
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '官方额度刷新失败')
+    } catch {
+      setNotice(t('official.failed'))
       await loadAll()
     }
   }
 
   async function applyQuotaAllocation() {
+    if (!confirm(t('set.applyAllConfirm'))) return
     await api('/api/admin/quota-allocation/apply', { method: 'POST' })
+    toast(t('set.applyAllDone'))
     await loadAll()
   }
 
@@ -494,7 +654,7 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
     setShowCreate(true)
   }
 
-  const selectedTitle = useMemo(() => nav.find((item) => item.id === page)?.label || '总览', [page])
+  const current = nav.find((item) => item.id === page) || nav[0]
 
   const userMap = useMemo(() => {
     const map: Record<string, string> = {}
@@ -502,29 +662,12 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
     return map
   }, [users])
 
-  const toggleSidebar = () => {
-    const next = !sidebarCollapsed
-    setSidebarCollapsed(next)
-    try { localStorage.setItem('kcp_sidebar_collapsed', String(next)) } catch {}
-  }
+  const upstreamOk = Boolean(stats?.hasUpstreamKey)
 
   return (
-    <div className={classNames('app-shell', sidebarCollapsed && 'sidebar-collapsed')}>
+    <div className={classNames('app-shell', sidebar.collapsed && 'sidebar-collapsed')}>
       <aside className="sidebar">
-        <div className="sidebar-brand">
-          <div className="logo-box">
-            <ShieldCheck size={22} />
-          </div>
-          <div className="sidebar-brand-text">
-            <strong>coding-plan-proxy</strong>
-            <span>internal quota gateway</span>
-          </div>
-          <button className="sidebar-toggle" onClick={toggleSidebar} title={sidebarCollapsed ? '展开' : '收起'}>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <polyline points={sidebarCollapsed ? "9 18 15 12 9 6" : "15 18 9 12 15 6"} />
-            </svg>
-          </button>
-        </div>
+        <SidebarBrand subtitle={t('brand.adminPanel')} collapsed={sidebar.collapsed} onToggle={sidebar.toggle} />
         <nav>
           {nav.map((item) => {
             const Icon = item.icon
@@ -541,34 +684,25 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
             )
           })}
         </nav>
-        <div className="sidebar-footer">
-          <div className="user-badge">
-            <User size={14} />
-            <span>{auth.user.username}</span>
-            <span className="role-tag">{auth.user.role}</span>
-          </div>
-          <div className="sidebar-actions">
-            <button className="ghost-button" onClick={() => void loadAll()} title="刷新">
-              <RefreshCw size={16} className={loading ? 'spin' : ''} />
-              <span>刷新</span>
-            </button>
-            <button className="ghost-button logout-btn" onClick={onLogout}>
-              <LogOut size={14} />
-              <span>退出</span>
-            </button>
-          </div>
-        </div>
+        <SidebarFooter auth={auth} loading={loading} onRefresh={() => void loadAll()} onLogout={onLogout} showRole />
       </aside>
 
       <main className="content">
         <header className="topbar">
           <div>
-            <h1>{selectedTitle}</h1>
-            <p>只做真实客户端透传、内部限额、并发控制和审计。</p>
+            <h1>{current.label}</h1>
+            <p>{current.subtitle}</p>
           </div>
-          <div className={classNames('status-pill', stats?.hasUpstreamKey ? 'ok' : 'warn')}>
-            {stats?.hasUpstreamKey ? <Check size={16} /> : <AlertTriangle size={16} />}
-            {stats?.hasUpstreamKey ? '上游 Key 已配置' : '缺少 CODING_PLAN_API_KEY'}
+          <div className="topbar-actions">
+            <div
+              className={classNames('status-pill', upstreamOk ? 'ok' : 'warn')}
+              title={upstreamOk ? t('status.upstreamReadyHint') : t('status.upstreamMissingHint')}
+            >
+              {upstreamOk ? <Check size={16} /> : <AlertTriangle size={16} />}
+              {upstreamOk ? t('status.upstreamReady') : t('status.upstreamMissing')}
+            </div>
+            <LanguageButton />
+            <ThemeButton />
           </div>
         </header>
 
@@ -576,14 +710,15 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
         {newSecret && (
           <div className="secret-banner">
             <div>
-              <strong>新 proxy key</strong>
+              <strong>{t('keys.created')}</strong>
               <code>{newSecret}</code>
+              <small>{t('keys.newSecretHint')}</small>
             </div>
-            <button className="ghost-button" onClick={() => void navigator.clipboard.writeText(newSecret)} title="复制">
+            <button className="ghost-button" onClick={() => void copy(newSecret)}>
               <Copy size={16} />
-              复制
+              {t('common.copy')}
             </button>
-            <button className="icon-button" onClick={() => setNewSecret('')} title="关闭">
+            <button className="icon-button" onClick={() => setNewSecret('')} title={t('common.close')}>
               ×
             </button>
           </div>
@@ -596,7 +731,6 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
           <KeysPage
             keys={keys}
             users={users}
-            userMap={userMap}
             showCreate={showCreate}
             setShowCreate={setShowCreate}
             keyForm={keyForm}
@@ -618,15 +752,17 @@ function AdminApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void })
             applyQuotaAllocation={applyQuotaAllocation}
           />
         )}
-        {page === 'users' && (
-          <UsersPage users={users} keys={keys} api={api} onRefresh={loadAll} />
-        )}
+        {page === 'users' && <UsersPage users={users} keys={keys} api={api} onRefresh={loadAll} />}
       </main>
     </div>
   )
 }
 
 function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) {
+  const { t } = useI18n()
+  const { toast } = useToast()
+  const fmt = useFormat()
+  const copy = useCopy()
   const [page, setPage] = useState<UserPage>('my-keys')
   const [keys, setKeys] = useState<ProxyKey[]>([])
   const [stats, setStats] = useState<any>(null)
@@ -634,15 +770,7 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
   const [loading, setLoading] = useState(false)
   const [notice, setNotice] = useState('')
   const [passwordForm, setPasswordForm] = useState({ current: '', newPwd: '', confirm: '' })
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    try { return localStorage.getItem('kcp_sidebar_collapsed') === 'true' } catch { return false }
-  })
-
-  const toggleSidebar = () => {
-    const next = !sidebarCollapsed
-    setSidebarCollapsed(next)
-    try { localStorage.setItem('kcp_sidebar_collapsed', String(next)) } catch {}
-  }
+  const sidebar = useSidebarState()
 
   async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await fetch(path, {
@@ -673,8 +801,8 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
       setKeys(nextKeys)
       setStats(nextStats)
       setUsage(nextUsage)
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '加载失败')
+    } catch {
+      setNotice(t('common.loadFailed'))
     } finally {
       setLoading(false)
     }
@@ -686,8 +814,9 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
 
   async function changePassword(event: FormEvent) {
     event.preventDefault()
+    setNotice('')
     if (passwordForm.newPwd !== passwordForm.confirm) {
-      setNotice('两次输入的新密码不一致')
+      setNotice(t('pwd.mismatch'))
       return
     }
     try {
@@ -698,38 +827,25 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
           newPassword: passwordForm.newPwd
         })
       })
-      setNotice('密码修改成功')
+      toast(t('pwd.done'))
       setPasswordForm({ current: '', newPwd: '', confirm: '' })
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '修改失败')
+    } catch {
+      setNotice(t('pwd.failed'))
     }
   }
 
   const nav = [
-    { id: 'my-keys' as UserPage, label: '我的 Keys', icon: KeyRound },
-    { id: 'usage' as UserPage, label: '审计日志', icon: Activity },
-    { id: 'settings' as UserPage, label: '修改密码', icon: Lock }
+    { id: 'my-keys' as UserPage, label: t('nav.myKeys'), subtitle: t('sub.myKeys'), icon: KeyRound },
+    { id: 'usage' as UserPage, label: t('nav.usage'), subtitle: t('sub.myUsage'), icon: Activity },
+    { id: 'settings' as UserPage, label: t('nav.password'), subtitle: t('sub.password'), icon: Lock }
   ]
 
-  const selectedTitle = nav.find((item) => item.id === page)?.label || '我的 Keys'
+  const current = nav.find((item) => item.id === page) || nav[0]
 
   return (
-    <div className={classNames('app-shell', sidebarCollapsed && 'sidebar-collapsed')}>
+    <div className={classNames('app-shell', sidebar.collapsed && 'sidebar-collapsed')}>
       <aside className="sidebar">
-        <div className="sidebar-brand">
-          <div className="logo-box">
-            <ShieldCheck size={22} />
-          </div>
-          <div className="sidebar-brand-text">
-            <strong>coding-plan-proxy</strong>
-            <span>用户面板</span>
-          </div>
-          <button className="sidebar-toggle" onClick={toggleSidebar} title={sidebarCollapsed ? '展开' : '收起'}>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <polyline points={sidebarCollapsed ? "9 18 15 12 9 6" : "15 18 9 12 15 6"} />
-            </svg>
-          </button>
-        </div>
+        <SidebarBrand subtitle={t('brand.userPanel')} collapsed={sidebar.collapsed} onToggle={sidebar.toggle} />
         <nav>
           {nav.map((item) => {
             const Icon = item.icon
@@ -746,33 +862,18 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
             )
           })}
         </nav>
-        <div className="sidebar-footer">
-          <div className="user-badge">
-            <User size={14} />
-            <span>{auth.user.username}</span>
-          </div>
-          <div className="sidebar-actions">
-            <button className="ghost-button" onClick={() => void loadAll()} title="刷新">
-              <RefreshCw size={16} className={loading ? 'spin' : ''} />
-              <span>刷新</span>
-            </button>
-            <button className="ghost-button logout-btn" onClick={onLogout}>
-              <LogOut size={14} />
-              <span>退出</span>
-            </button>
-          </div>
-        </div>
+        <SidebarFooter auth={auth} loading={loading} onRefresh={() => void loadAll()} onLogout={onLogout} />
       </aside>
 
       <main className="content">
         <header className="topbar">
           <div>
-            <h1>{selectedTitle}</h1>
-            <p>
-              {page === 'usage'
-                ? '仅展示你名下 proxy key 产生的调用记录。'
-                : '查看你被分配的 proxy key 和额度使用情况。'}
-            </p>
+            <h1>{current.label}</h1>
+            <p>{current.subtitle}</p>
+          </div>
+          <div className="topbar-actions">
+            <LanguageButton />
+            <ThemeButton />
           </div>
         </header>
 
@@ -787,9 +888,9 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
                     <KeyRound size={19} />
                   </div>
                   <div>
-                    <span>我的 Keys</span>
+                    <span>{t('my.keys')}</span>
                     <strong>{keys.length}</strong>
-                    <small>已分配</small>
+                    <small>{t('my.keysHint')}</small>
                   </div>
                 </article>
                 <article className="metric-card">
@@ -797,9 +898,9 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
                     <Activity size={19} />
                   </div>
                   <div>
-                    <span>今日请求</span>
-                    <strong>{fmtNumber(stats.todayRequests)}</strong>
-                    <small>累计 {fmtNumber(stats.totalRequests)}</small>
+                    <span>{t('dash.todayRequests')}</span>
+                    <strong>{fmt.num(stats.todayRequests)}</strong>
+                    <small>{t('dash.allTime', { n: fmt.num(stats.totalRequests) })}</small>
                   </div>
                 </article>
                 <article className="metric-card">
@@ -807,16 +908,16 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
                     <Gauge size={19} />
                   </div>
                   <div>
-                    <span>今日 Tokens</span>
-                    <strong>{fmtNumber(stats.todayTokens)}</strong>
-                    <small>累计 {fmtNumber(stats.totalTokens)}</small>
+                    <span>{t('dash.todayTokens')}</span>
+                    <strong>{fmt.num(stats.todayTokens)}</strong>
+                    <small>{t('dash.allTime', { n: fmt.num(stats.totalTokens) })}</small>
                   </div>
                 </article>
               </div>
             )}
             {keys.length === 0 ? (
               <div className="panel">
-                <p className="muted-text">暂无分配给你的 proxy key。</p>
+                <EmptyState icon={KeyRound} message={t('my.empty')} />
               </div>
             ) : (
               <div className="key-usage-grid">
@@ -825,9 +926,9 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
                     <div className="usage-card-title">
                       <strong>{key.name}</strong>
                       <div className="usage-card-badges">
-                        <span className="badge neutral">{key.quotaPercent}% 总池</span>
+                        <span className="badge neutral">{t('quota.share', { n: key.quotaPercent })}</span>
                         <span className={classNames('badge', key.active ? 'active' : 'paused')}>
-                          {key.active ? '启用' : '暂停'}
+                          {key.active ? t('common.active') : t('common.paused')}
                         </span>
                       </div>
                     </div>
@@ -835,16 +936,13 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
                       <code>{key.keyPreview}</code>
                       <button
                         className="icon-button"
-                        onClick={() => void navigator.clipboard.writeText(key.secret)}
-                        title="复制完整 Key"
+                        onClick={() => void copy(key.secret)}
+                        title={t('keys.copyFull')}
                       >
                         <Copy size={14} />
                       </button>
                     </div>
-                    <QuotaLine label="5h 请求" used={key.usage.fiveHours.requests} limit={key.limits.fiveHours.requests} dynamic={key.dynamicLimits?.fiveHours} />
-                    <QuotaLine label="5h Token" used={key.usage.fiveHours.tokens} limit={key.limits.fiveHours.tokens} dynamic={key.dynamicLimits?.fiveHours} isToken />
-                    <QuotaLine label="7d 请求" used={key.usage.week.requests} limit={key.limits.week.requests} dynamic={key.dynamicLimits?.week} />
-                    <QuotaLine label="7d Token" used={key.usage.week.tokens} limit={key.limits.week.tokens} dynamic={key.dynamicLimits?.week} isToken />
+                    <KeyQuotaLines keyItem={key} />
                   </article>
                 ))}
               </div>
@@ -857,30 +955,33 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
         {page === 'settings' && (
           <form className="panel form-panel" onSubmit={changePassword} style={{ maxWidth: 480 }}>
             <div className="panel-heading">
-              <h2>修改密码</h2>
+              <h2>{t('pwd.title')}</h2>
             </div>
             <label>
-              当前密码
+              {t('pwd.current')}
               <input
                 type="password"
+                autoComplete="current-password"
                 value={passwordForm.current}
                 onChange={(e) => setPasswordForm({ ...passwordForm, current: e.target.value })}
                 required
               />
             </label>
             <label>
-              新密码
+              {t('pwd.new')}
               <input
                 type="password"
+                autoComplete="new-password"
                 value={passwordForm.newPwd}
                 onChange={(e) => setPasswordForm({ ...passwordForm, newPwd: e.target.value })}
                 required
               />
             </label>
             <label>
-              确认新密码
+              {t('pwd.confirm')}
               <input
                 type="password"
+                autoComplete="new-password"
                 value={passwordForm.confirm}
                 onChange={(e) => setPasswordForm({ ...passwordForm, confirm: e.target.value })}
                 required
@@ -888,12 +989,33 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
             </label>
             <button className="primary-button" type="submit">
               <Save size={16} />
-              修改密码
+              {t('pwd.submit')}
             </button>
           </form>
         )}
       </main>
     </div>
+  )
+}
+
+function EmptyState({ icon: Icon, message }: { icon: any; message: string }) {
+  return (
+    <div className="empty-state">
+      <Icon size={28} />
+      <p>{message}</p>
+    </div>
+  )
+}
+
+function KeyQuotaLines({ keyItem }: { keyItem: ProxyKey }) {
+  const { t } = useI18n()
+  return (
+    <>
+      <QuotaLine label={t('quota.req5h')} used={keyItem.usage.fiveHours.requests} limit={keyItem.limits.fiveHours.requests} dynamic={keyItem.dynamicLimits?.fiveHours} />
+      <QuotaLine label={t('quota.tok5h')} used={keyItem.usage.fiveHours.tokens} limit={keyItem.limits.fiveHours.tokens} dynamic={keyItem.dynamicLimits?.fiveHours} isToken />
+      <QuotaLine label={t('quota.req7d')} used={keyItem.usage.week.requests} limit={keyItem.limits.week.requests} dynamic={keyItem.dynamicLimits?.week} />
+      <QuotaLine label={t('quota.tok7d')} used={keyItem.usage.week.tokens} limit={keyItem.limits.week.tokens} dynamic={keyItem.dynamicLimits?.week} isToken />
+    </>
   )
 }
 
@@ -908,12 +1030,40 @@ function Dashboard({
   officialUsage: OfficialUsage | null
   refreshOfficialUsage: () => Promise<void>
 }) {
+  const { t } = useI18n()
+  const fmt = useFormat()
+
   const cards = [
-    { label: 'Proxy Keys', value: `${stats.activeKeys}/${stats.totalKeys}`, hint: '启用 / 全部', icon: KeyRound, tone: 'blue' },
-    { label: '今日请求', value: fmtNumber(stats.todayRequests), hint: `累计 ${fmtNumber(stats.totalRequests)}`, icon: Activity, tone: 'green' },
-    { label: '今日 Tokens', value: fmtNumber(stats.todayTokens), hint: `累计 ${fmtNumber(stats.totalTokens)}`, icon: Gauge, tone: 'amber' },
-    { label: '平均延迟', value: `${fmtNumber(stats.avgLatency)}ms`, hint: `${fmtNumber(stats.errors)} 次错误`, icon: Clock, tone: 'rose' }
+    {
+      label: t('dash.keys'),
+      value: `${stats.activeKeys}/${stats.totalKeys}`,
+      hint: t('dash.keysHint', { active: stats.activeKeys, total: stats.totalKeys }),
+      icon: KeyRound,
+      tone: 'blue'
+    },
+    {
+      label: t('dash.todayRequests'),
+      value: fmt.num(stats.todayRequests),
+      hint: t('dash.allTime', { n: fmt.num(stats.totalRequests) }),
+      icon: Activity,
+      tone: 'green'
+    },
+    {
+      label: t('dash.todayTokens'),
+      value: fmt.num(stats.todayTokens),
+      hint: t('dash.allTime', { n: fmt.num(stats.totalTokens) }),
+      icon: Gauge,
+      tone: 'amber'
+    },
+    {
+      label: t('dash.latency'),
+      value: `${fmt.num(stats.avgLatency)}ms`,
+      hint: t('dash.errors', { n: fmt.num(stats.errors) }),
+      icon: Clock,
+      tone: 'rose'
+    }
   ]
+
   return (
     <section className="stack">
       <div className="card-grid">
@@ -936,28 +1086,34 @@ function Dashboard({
       <OfficialUsagePanel officialUsage={officialUsage} refreshInfo={stats.refreshInfo} refreshOfficialUsage={refreshOfficialUsage} />
       <section className="panel">
         <div className="panel-heading">
-          <h2>成员窗口使用</h2>
-          <span>默认每人 {(stats.settings.defaultQuotaPercent ?? 45).toFixed(2)}%，预留 {stats.settings.reservePercent ?? 10}%</span>
+          <h2>{t('dash.memberUsage')}</h2>
+          <span>
+            {t('dash.memberUsageHint', {
+              percent: (stats.settings.defaultQuotaPercent ?? 45).toFixed(2),
+              reserve: stats.settings.reservePercent ?? 10
+            })}
+          </span>
         </div>
-        <div className="key-usage-grid">
-          {keys.map((key) => (
-            <article className="usage-card" key={key.id}>
-              <div className="usage-card-title">
-                <strong>{key.name}</strong>
-                <div className="usage-card-badges">
-                  <span className="badge neutral">{key.quotaPercent}% 总池</span>
-                  <span className={classNames('badge', key.active ? 'active' : 'paused')}>
-                    {key.active ? '启用' : '暂停'}
-                  </span>
+        {keys.length === 0 ? (
+          <EmptyState icon={KeyRound} message={t('dash.noKeys')} />
+        ) : (
+          <div className="key-usage-grid">
+            {keys.map((key) => (
+              <article className="usage-card" key={key.id}>
+                <div className="usage-card-title">
+                  <strong>{key.name}</strong>
+                  <div className="usage-card-badges">
+                    <span className="badge neutral">{t('quota.share', { n: key.quotaPercent })}</span>
+                    <span className={classNames('badge', key.active ? 'active' : 'paused')}>
+                      {key.active ? t('common.active') : t('common.paused')}
+                    </span>
+                  </div>
                 </div>
-              </div>
-              <QuotaLine label="5h 请求" used={key.usage.fiveHours.requests} limit={key.limits.fiveHours.requests} dynamic={key.dynamicLimits?.fiveHours} />
-              <QuotaLine label="5h Token" used={key.usage.fiveHours.tokens} limit={key.limits.fiveHours.tokens} dynamic={key.dynamicLimits?.fiveHours} isToken />
-              <QuotaLine label="7d 请求" used={key.usage.week.requests} limit={key.limits.week.requests} dynamic={key.dynamicLimits?.week} />
-              <QuotaLine label="7d Token" used={key.usage.week.tokens} limit={key.limits.week.tokens} dynamic={key.dynamicLimits?.week} isToken />
-            </article>
-          ))}
-        </div>
+                <KeyQuotaLines keyItem={key} />
+              </article>
+            ))}
+          </div>
+        )}
       </section>
     </section>
   )
@@ -972,45 +1128,51 @@ function OfficialUsagePanel({
   refreshInfo: RefreshInfo
   refreshOfficialUsage: () => Promise<void>
 }) {
+  const { t } = useI18n()
+  const fmt = useFormat()
   const ok = officialUsage?.ok
+
   return (
     <section className="panel">
       <div className="panel-heading">
         <div>
-          <h2>官方实时额度</h2>
+          <h2>{t('official.title')}</h2>
           <span>
             {refreshInfo.intervalMinutes <= 0
-              ? '被动模式：手动刷新 + 429 触发'
-              : `自适应刷新：${refreshInfo.intervalMinutes}分钟 / 下次刷新：${fmtCountdown(refreshInfo.nextRefreshInSeconds)}`}
+              ? t('official.passive')
+              : t('official.auto', {
+                  min: refreshInfo.intervalMinutes,
+                  countdown: fmt.countdown(refreshInfo.nextRefreshInSeconds)
+                })}
           </span>
         </div>
         <button className="ghost-button" onClick={() => void refreshOfficialUsage()}>
           <RefreshCw size={16} />
-          手动刷新
+          {t('official.refreshNow')}
         </button>
       </div>
       {!officialUsage ? (
-        <p className="muted-text">尚未刷新。该功能默认关闭，需在设置页启用后才会请求官方 usage 接口。</p>
+        <EmptyState icon={Gauge} message={t('official.notFetched')} />
       ) : ok ? (
         <div className="official-grid">
-          <OfficialQuotaCard title="5h 会话窗口" quota={officialUsage.session} />
-          <OfficialQuotaCard title="7d 周期窗口" quota={officialUsage.largestWindow} />
+          <OfficialQuotaCard title={t('official.session')} quota={officialUsage.session} />
+          <OfficialQuotaCard title={t('official.weekly')} quota={officialUsage.largestWindow} />
           <article className="official-card compact">
-            <span>并发上限</span>
+            <span>{t('official.parallel')}</span>
             <strong>{officialUsage.parallelLimit ?? '-'}</strong>
-            <small>官方 parallel.limit</small>
+            <small>{t('official.parallelHint')}</small>
           </article>
           <article className="official-card compact">
-            <span>上次刷新</span>
-            <strong>{fmtDate(officialUsage.fetchedAt)}</strong>
+            <span>{t('official.lastFetch')}</span>
+            <strong>{fmt.date(officialUsage.fetchedAt)}</strong>
             <small>{officialUsage.userAgent || 'CodingPlanProxy/0.1 quota-check'}</small>
           </article>
         </div>
       ) : (
         <div className="official-error">
-          <strong>官方额度刷新失败</strong>
+          <strong>{t('official.failed')}</strong>
           <span>{officialUsage.error || `HTTP ${officialUsage.status || 0}`}</span>
-          <small>当前不会伪装成官方客户端；如果官方拒绝该 UA，会保留失败状态供你判断。</small>
+          <small>{t('official.failedHint')}</small>
         </div>
       )}
     </section>
@@ -1018,11 +1180,14 @@ function OfficialUsagePanel({
 }
 
 function OfficialQuotaCard({ title, quota }: { title: string; quota?: OfficialQuota | null }) {
+  const { t } = useI18n()
+  const fmt = useFormat()
   const limit = quota?.limit ?? 0
   const used = quota?.used ?? 0
   const pct = quota?.percentUsed ?? percent(used, limit)
   const health = quota?.health || 'unknown'
   const countdown = quota?.secondsUntilReset ?? null
+
   return (
     <article className={classNames('official-card', healthClass(health))}>
       <div className="official-card-header">
@@ -1031,17 +1196,17 @@ function OfficialQuotaCard({ title, quota }: { title: string; quota?: OfficialQu
       </div>
       <div className="official-card-body">
         <div className="official-metric">
-          <strong>{fmtNumber(used)} / {limit ? fmtNumber(limit) : '-'}</strong>
-          <small>封装数据 · 非真实配额</small>
+          <strong>{fmt.num(used)} / {limit ? fmt.num(limit) : '-'}</strong>
         </div>
         <div className="official-metric secondary">
-          <span>{pct}% 显示已用</span>
+          <span>{t('official.used', { pct })}</span>
+          <small>· {t('official.reported')}</small>
         </div>
       </div>
       {countdown !== null && countdown > 0 && (
         <div className="official-countdown">
           <Clock size={12} />
-          <small>窗口重置：{fmtCountdown(countdown)}后</small>
+          <small>{t('official.resetIn', { t: fmt.countdown(countdown) })}</small>
         </div>
       )}
       <div className="progress">
@@ -1064,15 +1229,12 @@ function QuotaLine({
   dynamic?: DynamicWindow | null
   isToken?: boolean
 }) {
-  const hasDynamic = dynamic && (
-    isToken ? dynamic.tokenDynamicLimit > 0 : dynamic.dynamicLimit > 0
-  )
-  const dynamicRemaining = hasDynamic
-    ? (isToken ? dynamic.tokenRemaining : dynamic.remaining)
-    : null
-  const displayLimit = hasDynamic
-    ? (isToken ? dynamic.tokenDynamicLimit : dynamic.dynamicLimit)
-    : limit
+  const { t } = useI18n()
+  const fmt = useFormat()
+
+  const hasDynamic = dynamic && (isToken ? dynamic.tokenDynamicLimit > 0 : dynamic.dynamicLimit > 0)
+  const dynamicRemaining = hasDynamic ? (isToken ? dynamic.tokenRemaining : dynamic.remaining) : null
+  const displayLimit = hasDynamic ? (isToken ? dynamic.tokenDynamicLimit : dynamic.dynamicLimit) : limit
   const barPct = percent(used, displayLimit)
   const rawPct = displayLimit > 0 ? Math.round((used / displayLimit) * 100) : 0
 
@@ -1081,14 +1243,14 @@ function QuotaLine({
       <div>
         <span>{label}</span>
         <small>
-          {fmtNumber(used)} / {displayLimit ? fmtNumber(displayLimit) : '不限'} · {rawPct}%
+          {fmt.num(used)} / {displayLimit ? fmt.num(displayLimit) : t('common.unlimited')} · {rawPct}%
           {hasDynamic && dynamicRemaining !== null && (
             <span className="dynamic-hint">
-              {' '}
-              · 剩余 {fmtNumber(dynamicRemaining)}
-              {isToken && dynamic?.inferredTotal && (
-                <span> (推算总量 {fmtNumber(dynamic.inferredTotal)})</span>
-              )}
+              {' · '}
+              {t('quota.remaining', { n: fmt.num(dynamicRemaining) })}
+              {isToken && dynamic?.inferredTotal ? (
+                <span>{` (${t('quota.inferred', { n: fmt.num(dynamic.inferredTotal) })})`}</span>
+              ) : null}
             </span>
           )}
         </small>
@@ -1109,7 +1271,6 @@ function QuotaLine({
 function KeysPage(props: {
   keys: ProxyKey[]
   users: User[]
-  userMap: Record<string, string>
   showCreate: boolean
   setShowCreate: (value: boolean) => void
   keyForm: typeof defaultKeyForm
@@ -1120,19 +1281,22 @@ function KeysPage(props: {
   deleteKey: (id: string) => Promise<void>
   openCreateKeyForm: () => void
 }) {
+  const { t } = useI18n()
+  const fmt = useFormat()
+  const copy = useCopy()
+
   return (
     <section className="stack">
       <div className="toolbar">
-        <p>每个人一个 proxy key。真实上游 Key 只留在服务器环境变量里。</p>
+        <p>{t('keys.intro')}</p>
         <button className="primary-button" onClick={props.openCreateKeyForm}>
           <Plus size={16} />
-          新建 Key
+          {t('keys.new')}
         </button>
       </div>
 
       {props.showCreate && (
         <KeyForm
-          title="新建 proxy key"
           form={props.keyForm}
           setForm={props.setKeyForm}
           onSubmit={props.createKey}
@@ -1141,141 +1305,164 @@ function KeysPage(props: {
         />
       )}
 
-      <section className="panel table-panel">
-        <table>
-          <thead>
-            <tr>
-              <th>成员</th>
-              <th>Key</th>
-              <th>分配给</th>
-              <th>占总池</th>
-              <th>5h 请求/Token</th>
-              <th>7d 请求/Token</th>
-              <th>并发</th>
-              <th>最近使用</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {props.keys.map((key) => (
-              <tr key={key.id}>
-                <td>
-                  <input
-                    className="table-input"
-                    defaultValue={key.name}
-                    onBlur={(event) => void props.updateKey(key.id, { name: event.target.value })}
-                  />
-                </td>
-                <td>
-                  <div className="key-secret-row">
-                    <code>{key.keyPreview}</code>
-                    <button
-                      className="icon-button"
-                      onClick={() => void navigator.clipboard.writeText(key.secret)}
-                      title="复制完整 Key"
-                    >
-                      <Copy size={14} />
-                    </button>
-                  </div>
-                </td>
-                <td>
-                  <select
-                    className="table-input"
-                    value={key.assignedToUserId || ''}
-                    onChange={(event) => void props.updateKey(key.id, { assignedToUserId: event.target.value || null })}
-                  >
-                    <option value="">未分配</option>
-                    {props.users.map((u) => (
-                      <option key={u.id} value={u.id}>{u.username}</option>
-                    ))}
-                  </select>
-                </td>
-                <td>
-                  <input
-                    className="quota-input"
-                    type="number"
-                    min={0}
-                    max={100}
-                    defaultValue={key.quotaPercent}
-                    onBlur={(event) => void props.updateKey(key.id, { quotaPercent: Number(event.target.value) })}
-                  />
-                  %
-                </td>
-                <td>
-                  {key.percentages.fiveHours.requests}% / {key.percentages.fiveHours.tokens}%
-                </td>
-                <td>
-                  {key.percentages.week.requests}% / {key.percentages.week.tokens}%
-                </td>
-                <td>{key.concurrencyLimit}</td>
-                <td>{fmtDate(key.lastUsedAt)}</td>
-                <td>
-                  <button
-                    className={classNames('badge-button', key.active ? 'active' : 'paused')}
-                    onClick={() => void props.updateKey(key.id, { active: !key.active })}
-                  >
-                    <PauseCircle size={14} />
-                    {key.active ? '启用' : '暂停'}
-                  </button>
-                </td>
-                <td>
-                  <div className="row-actions">
-                    <button className="icon-button" onClick={() => void props.rotateKey(key.id)} title="轮换 Key">
-                      <RotateCcw size={15} />
-                    </button>
-                    <button className="icon-button danger" onClick={() => void props.deleteKey(key.id)} title="删除">
-                      <Trash2 size={15} />
-                    </button>
-                  </div>
-                </td>
+      {props.keys.length === 0 ? (
+        <section className="panel">
+          <EmptyState icon={KeyRound} message={t('keys.empty')} />
+        </section>
+      ) : (
+        <section className="panel table-panel">
+          <table>
+            <thead>
+              <tr>
+                <th>{t('keys.thName')}</th>
+                <th>{t('keys.thKey')}</th>
+                <th>{t('keys.thAssignee')}</th>
+                <th>{t('keys.thShare')}</th>
+                <th>{t('keys.th5h')}</th>
+                <th>{t('keys.th7d')}</th>
+                <th>{t('keys.thConcurrency')}</th>
+                <th>{t('keys.thLastUsed')}</th>
+                <th>{t('keys.thStatus')}</th>
+                <th>{t('keys.thActions')}</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
+            </thead>
+            <tbody>
+              {props.keys.map((key) => (
+                <tr key={key.id}>
+                  <td>
+                    <input
+                      className="table-input"
+                      defaultValue={key.name}
+                      title={t('keys.renameHint')}
+                      onBlur={(event) => {
+                        if (event.target.value !== key.name) {
+                          void props.updateKey(key.id, { name: event.target.value })
+                        }
+                      }}
+                    />
+                  </td>
+                  <td>
+                    <div className="key-secret-row">
+                      <code>{key.keyPreview}</code>
+                      <button
+                        className="icon-button"
+                        onClick={() => void copy(key.secret)}
+                        title={t('keys.copyFull')}
+                      >
+                        <Copy size={14} />
+                      </button>
+                    </div>
+                  </td>
+                  <td>
+                    <select
+                      className="table-input"
+                      value={key.assignedToUserId || ''}
+                      onChange={(event) => void props.updateKey(key.id, { assignedToUserId: event.target.value || null })}
+                    >
+                      <option value="">{t('common.unassigned')}</option>
+                      {props.users.map((u) => (
+                        <option key={u.id} value={u.id}>{u.username}</option>
+                      ))}
+                    </select>
+                  </td>
+                  <td>
+                    <input
+                      className="quota-input"
+                      type="number"
+                      min={0}
+                      max={100}
+                      defaultValue={key.quotaPercent}
+                      title={t('keys.shareHint')}
+                      onBlur={(event) => {
+                        const next = Number(event.target.value)
+                        if (next !== key.quotaPercent) {
+                          void props.updateKey(key.id, { quotaPercent: next })
+                        }
+                      }}
+                    />
+                    %
+                  </td>
+                  <td>
+                    {key.percentages.fiveHours.requests}% / {key.percentages.fiveHours.tokens}%
+                  </td>
+                  <td>
+                    {key.percentages.week.requests}% / {key.percentages.week.tokens}%
+                  </td>
+                  <td>{key.concurrencyLimit}</td>
+                  <td>{fmt.date(key.lastUsedAt)}</td>
+                  <td>
+                    <button
+                      className={classNames('badge-button', key.active ? 'active' : 'paused')}
+                      title={key.active ? t('keys.togglePause') : t('keys.toggleResume')}
+                      onClick={() => void props.updateKey(key.id, { active: !key.active })}
+                    >
+                      <PauseCircle size={14} />
+                      {key.active ? t('common.active') : t('common.paused')}
+                    </button>
+                  </td>
+                  <td>
+                    <div className="row-actions">
+                      <button className="icon-button" onClick={() => void props.rotateKey(key.id)} title={t('keys.rotate')}>
+                        <RotateCcw size={15} />
+                      </button>
+                      <button className="icon-button danger" onClick={() => void props.deleteKey(key.id)} title={t('common.delete')}>
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
     </section>
   )
 }
 
 function KeyForm({
-  title,
   form,
   setForm,
   onSubmit,
   onCancel,
   users
 }: {
-  title: string
   form: typeof defaultKeyForm
   setForm: (value: typeof defaultKeyForm) => void
   onSubmit: (event: FormEvent) => Promise<void>
   onCancel: () => void
   users: User[]
 }) {
+  const { t } = useI18n()
   const update = (patch: Partial<typeof defaultKeyForm>) => setForm({ ...form, ...patch })
+
   return (
     <form className="panel form-panel" onSubmit={(event) => void onSubmit(event)}>
       <div className="panel-heading">
-        <h2>{title}</h2>
-        <span>默认使用设置页的"人数 / 预留比例"计算出的每人占比。</span>
+        <h2>{t('keys.formTitle')}</h2>
+        <span>{t('keys.formHint')}</span>
       </div>
       <div className="form-grid">
         <label>
-          名称
-          <input value={form.name} onChange={(event) => update({ name: event.target.value })} required />
+          {t('keys.name')}
+          <input
+            value={form.name}
+            placeholder={t('keys.namePlaceholder')}
+            onChange={(event) => update({ name: event.target.value })}
+            required
+          />
         </label>
         <label>
-          分配给普通用户
+          {t('keys.assignee')}
           <select value={form.assignedToUserId} onChange={(event) => update({ assignedToUserId: event.target.value })}>
-            <option value="">未分配</option>
+            <option value="">{t('common.unassigned')}</option>
             {users.map((u) => (
               <option key={u.id} value={u.id}>{u.username}</option>
             ))}
           </select>
         </label>
         <label>
-          占总池比例 %
+          {t('keys.share')}
           <input
             type="number"
             min={0}
@@ -1285,25 +1472,30 @@ function KeyForm({
           />
         </label>
         <label>
-          并发上限
+          {t('keys.concurrency')}
           <input
             type="number"
+            min={1}
             value={form.concurrencyLimit}
             onChange={(event) => update({ concurrencyLimit: Number(event.target.value) })}
           />
         </label>
       </div>
       <label>
-        备注
-        <textarea value={form.notes} onChange={(event) => update({ notes: event.target.value })} />
+        {t('keys.notes')}
+        <textarea
+          value={form.notes}
+          placeholder={t('keys.notesPlaceholder')}
+          onChange={(event) => update({ notes: event.target.value })}
+        />
       </label>
       <div className="form-actions">
         <button type="button" className="ghost-button" onClick={onCancel}>
-          取消
+          {t('common.cancel')}
         </button>
         <button className="primary-button" type="submit">
           <Save size={16} />
-          创建
+          {t('common.create')}
         </button>
       </div>
     </form>
@@ -1311,31 +1503,43 @@ function KeyForm({
 }
 
 function UsagePage({ usage }: { usage: UsageEntry[] }) {
+  const { t } = useI18n()
+  const fmt = useFormat()
+
+  if (usage.length === 0) {
+    return (
+      <section className="panel">
+        <EmptyState icon={Inbox} message={t('usage.empty')} />
+      </section>
+    )
+  }
+
   return (
     <section className="panel table-panel">
+      <small className="table-caption">{t('usage.count', { n: usage.length })}</small>
       <table>
         <thead>
           <tr>
-            <th>时间</th>
-            <th>成员</th>
-            <th>状态</th>
-            <th>模型</th>
-            <th>Tokens</th>
-            <th>延迟</th>
-            <th>User-Agent</th>
-            <th>错误</th>
+            <th>{t('usage.thTime')}</th>
+            <th>{t('usage.thKey')}</th>
+            <th>{t('usage.thStatus')}</th>
+            <th>{t('usage.thModel')}</th>
+            <th>{t('usage.thTokens')}</th>
+            <th>{t('usage.thLatency')}</th>
+            <th>{t('usage.thClient')}</th>
+            <th>{t('usage.thError')}</th>
           </tr>
         </thead>
         <tbody>
           {usage.map((item) => (
             <tr key={item.id}>
-              <td>{fmtDate(item.createdAt)}</td>
+              <td>{fmt.date(item.createdAt)}</td>
               <td>{item.keyName}</td>
               <td>
                 <span className={classNames('status-code', item.status >= 400 ? 'bad' : 'good')}>{item.status}</span>
               </td>
               <td>{item.model || '-'}</td>
-              <td>{fmtNumber(item.totalTokens)}</td>
+              <td>{fmt.num(item.totalTokens)}</td>
               <td>{item.latencyMs}ms</td>
               <td className="ua-cell" title={item.userAgent}>
                 {item.userAgent || '-'}
@@ -1362,6 +1566,10 @@ function SettingsPage({
   refreshOfficialUsage: () => Promise<void>
   applyQuotaAllocation: () => Promise<void>
 }) {
+  const { t } = useI18n()
+  const copy = useCopy()
+  const endpoint = `${window.location.origin}/v1`
+
   const applyPreset = (preset: keyof typeof quotaPresets) => {
     const { label, ...values } = quotaPresets[preset]
     setSettings({ ...settings, ...values })
@@ -1371,11 +1579,11 @@ function SettingsPage({
     <section className="settings-grid">
       <form className="panel form-panel" onSubmit={(event) => void saveSettings(event)}>
         <div className="panel-heading">
-          <h2>代理设置</h2>
-          <span>上游 Key 只从服务端环境变量读取，不在面板里展示。</span>
+          <h2>{t('set.proxy')}</h2>
+          <span>{t('set.proxyHint')}</span>
         </div>
         <label>
-          上游 Base URL
+          {t('set.baseUrl')}
           <input
             value={settings.upstreamBaseUrl}
             onChange={(event) => setSettings({ ...settings, upstreamBaseUrl: event.target.value })}
@@ -1383,17 +1591,19 @@ function SettingsPage({
         </label>
         <div className="form-grid">
           <label>
-            全局并发上限
+            {t('set.globalConcurrency')}
             <input
               type="number"
+              min={1}
               value={settings.globalConcurrencyLimit}
               onChange={(event) => setSettings({ ...settings, globalConcurrencyLimit: Number(event.target.value) })}
             />
           </label>
           <label>
-            日志保留天数
+            {t('set.keepDays')}
             <input
               type="number"
+              min={1}
               value={settings.keepUsageDays}
               onChange={(event) => setSettings({ ...settings, keepUsageDays: Number(event.target.value) })}
             />
@@ -1405,15 +1615,13 @@ function SettingsPage({
             checked={settings.mfjsSanitizeEnabled}
             onChange={(event) => setSettings({ ...settings, mfjsSanitizeEnabled: event.target.checked })}
           />
-          净化工具 Schema 为 Kimi 兼容格式（MFJS）
+          {t('set.mfjs')}
         </label>
-        <p className="muted-text">
-          仅在上游为 Kimi/Moonshot 时开启：把 tools 的 JSON Schema 规范化为 Moonshot Flavored JSON Schema，
-          修正裸布尔 schema、anyOf 父级 type 等会触发 400 的写法。已合法的 schema 不受影响。默认关闭。
-        </p>
+        <small className="field-hint">{t('set.mfjsHint')}</small>
+
         <div className="panel-heading compact-heading">
-          <h2>官方额度检查</h2>
-          <span>使用服务端 CODING_PLAN_API_KEY 请求官方 usage 接口。</span>
+          <h2>{t('set.quotaCheck')}</h2>
+          <span>{t('set.quotaCheckHint')}</span>
         </div>
         <label className="checkbox-row">
           <input
@@ -1421,11 +1629,11 @@ function SettingsPage({
             checked={settings.quotaCheckEnabled}
             onChange={(event) => setSettings({ ...settings, quotaCheckEnabled: event.target.checked })}
           />
-          启用官方额度检查
+          {t('set.quotaEnable')}
         </label>
         <div className="form-grid">
           <label>
-            自动刷新间隔分钟（0 = 禁用定时刷新）
+            {t('set.interval')}
             <input
               type="number"
               min={0}
@@ -1434,7 +1642,7 @@ function SettingsPage({
             />
           </label>
           <label>
-            额度检查 User-Agent
+            {t('set.ua')}
             <input
               value={settings.quotaCheckUserAgent}
               onChange={(event) => setSettings({ ...settings, quotaCheckUserAgent: event.target.value })}
@@ -1447,7 +1655,7 @@ function SettingsPage({
             checked={settings.quotaCheckOn429}
             onChange={(event) => setSettings({ ...settings, quotaCheckOn429: event.target.checked })}
           />
-          上游返回 429 时自动刷新官方额度（被动触发）
+          {t('set.on429')}
         </label>
         <div className="preset-row">
           <button
@@ -1457,22 +1665,24 @@ function SettingsPage({
             disabled={!settings.quotaCheckEnabled}
           >
             <RefreshCw size={16} />
-            手动刷新官方额度
+            {t('set.refreshNow')}
           </button>
         </div>
-        <p className="muted-text">
-          当前身份：{settings.quotaCheckUserAgent || 'CodingPlanProxy/0.1 quota-check'}。
+        <small className="field-hint">
+          {t('set.identity', { ua: settings.quotaCheckUserAgent || 'CodingPlanProxy/0.1 quota-check' })}
+          {' '}
           {settings.quotaCheckIntervalMinutes > 0
-            ? `定时刷新每 ${settings.quotaCheckIntervalMinutes} 分钟一次。`
-            : '定时刷新已禁用，仅通过手动刷新和 429 被动触发查询官方额度。'}
-        </p>
+            ? t('set.intervalOn', { n: settings.quotaCheckIntervalMinutes })
+            : t('set.intervalOff')}
+        </small>
+
         <div className="panel-heading compact-heading">
-          <h2>额度分配</h2>
-          <span>每人默认占比 = (100% - 预留%) / 人数。</span>
+          <h2>{t('set.allocation')}</h2>
+          <span>{t('set.allocationHint')}</span>
         </div>
         <div className="form-grid">
           <label>
-            人数
+            {t('set.memberCount')}
             <input
               type="number"
               min={1}
@@ -1481,7 +1691,7 @@ function SettingsPage({
             />
           </label>
           <label>
-            预留比例 %
+            {t('set.reserve')}
             <input
               type="number"
               min={0}
@@ -1493,19 +1703,20 @@ function SettingsPage({
         </div>
         <div className="allocation-summary">
           <div>
-            <span>当前每人默认占比</span>
+            <span>{t('set.currentShare')}</span>
             <strong>{(((100 - settings.reservePercent) / Math.max(1, settings.memberCount)) || 0).toFixed(2)}%</strong>
           </div>
           <button type="button" className="ghost-button" onClick={() => void applyQuotaAllocation()}>
-            应用到所有 Key
+            {t('set.applyAll')}
           </button>
         </div>
+
         <div className="panel-heading compact-heading">
-          <h2>官方同步策略</h2>
-          <span>官方百分比只用于动态估算 token 总池，预设请求上限仍作为硬限制。</span>
+          <h2>{t('set.sync')}</h2>
+          <span>{t('set.syncHint')}</span>
         </div>
         <label>
-          外部消耗权重（0-1）
+          {t('set.extWeight')}
           <input
             type="number"
             min={0}
@@ -1515,24 +1726,23 @@ function SettingsPage({
             onChange={(event) => setSettings({ ...settings, externalUsageWeight: Number(event.target.value) })}
           />
         </label>
-        <p className="muted-text">
-          官方同步会按刷新时的已用百分比估算本周期 token 总池；若官方消耗明显高于代理日志，差额先消耗预留池，再按权重压缩所有人的剩余额度。
-        </p>
+        <small className="field-hint">{t('set.extWeightHint')}</small>
+
         <div className="panel-heading compact-heading">
-          <h2>账号总池</h2>
-          <span>每个 proxy key 的硬上限 = 总池 × 占比。</span>
+          <h2>{t('set.pool')}</h2>
+          <span>{t('set.poolHint')}</span>
         </div>
         <div className="preset-row">
           <button type="button" className="ghost-button" onClick={() => applyPreset('allegretto')}>
-            Allegretto 预设
+            {quotaPresets.allegretto.label}
           </button>
           <button type="button" className="ghost-button" onClick={() => applyPreset('andante')}>
-            Andante 预设
+            {quotaPresets.andante.label}
           </button>
         </div>
         <div className="form-grid">
           <label>
-            5h 总请求
+            {t('set.req5h')}
             <input
               type="number"
               value={settings.totalFiveHourRequestLimit}
@@ -1540,7 +1750,7 @@ function SettingsPage({
             />
           </label>
           <label>
-            5h 总 Token
+            {t('set.tok5h')}
             <input
               type="number"
               value={settings.totalFiveHourTokenLimit}
@@ -1548,7 +1758,7 @@ function SettingsPage({
             />
           </label>
           <label>
-            7d 总请求
+            {t('set.req7d')}
             <input
               type="number"
               value={settings.totalWeeklyRequestLimit}
@@ -1556,7 +1766,7 @@ function SettingsPage({
             />
           </label>
           <label>
-            7d 总 Token
+            {t('set.tok7d')}
             <input
               type="number"
               value={settings.totalWeeklyTokenLimit}
@@ -1566,13 +1776,19 @@ function SettingsPage({
         </div>
         <button className="primary-button" type="submit">
           <Save size={16} />
-          保存设置
+          {t('set.save')}
         </button>
       </form>
+
       <article className="panel policy-panel">
-        <h2>使用边界</h2>
-        <p>代理会透传客户端原始 User-Agent，仅替换上游 Authorization。请把客户端 Base URL 配到：</p>
-        <code>{window.location.origin}/v1</code>
+        <h2>{t('set.endpoint')}</h2>
+        <p>{t('set.endpointHint')}</p>
+        <div className="endpoint-row">
+          <code>{endpoint}</code>
+          <button className="icon-button" onClick={() => void copy(endpoint)} title={t('set.copyEndpoint')}>
+            <Copy size={14} />
+          </button>
+        </div>
       </article>
     </section>
   )
@@ -1589,6 +1805,9 @@ function UsersPage({
   api: <T>(path: string, init?: RequestInit) => Promise<T>
   onRefresh: () => Promise<void>
 }) {
+  const { t } = useI18n()
+  const { toast } = useToast()
+  const fmt = useFormat()
   const [showCreate, setShowCreate] = useState(false)
   const [form, setForm] = useState({ username: '', password: '', role: 'user' as UserRole })
   const [notice, setNotice] = useState('')
@@ -1603,24 +1822,28 @@ function UsersPage({
       })
       setShowCreate(false)
       setForm({ username: '', password: '', role: 'user' })
+      toast(t('users.created'))
       await onRefresh()
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '创建失败')
+    } catch {
+      setNotice(t('users.createFailed'))
     }
   }
 
   async function deleteUser(id: string) {
-    if (!confirm('确认删除这个用户？其关联的 key 将变为未分配。')) return
+    const target = users.find((u) => u.id === id)
+    if (!confirm(t('users.deleteConfirm', { name: target?.username || '' }))) return
     try {
       await api(`/api/admin/users/${id}`, { method: 'DELETE' })
+      toast(t('users.deleted'))
       await onRefresh()
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '删除失败')
+    } catch {
+      setNotice(t('users.deleteFailed'))
     }
   }
 
   async function resetPassword(id: string) {
-    const newPassword = prompt('输入新密码：')
+    const target = users.find((u) => u.id === id)
+    const newPassword = prompt(t('users.resetPrompt', { name: target?.username || '' }))
     if (!newPassword) return
     try {
       await api(`/api/admin/users/${id}`, {
@@ -1628,9 +1851,9 @@ function UsersPage({
         body: JSON.stringify({ password: newPassword })
       })
       await onRefresh()
-      setNotice('密码已重置')
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '重置失败')
+      toast(t('users.resetDone'))
+    } catch {
+      setNotice(t('users.resetFailed'))
     }
   }
 
@@ -1647,10 +1870,10 @@ function UsersPage({
   return (
     <section className="stack">
       <div className="toolbar">
-        <p>管理普通用户和管理员。创建后把账号密码发给对应成员。</p>
+        <p>{t('users.intro')}</p>
         <button className="primary-button" onClick={() => setShowCreate(true)}>
           <Plus size={16} />
-          新建用户
+          {t('users.new')}
         </button>
       </div>
 
@@ -1659,15 +1882,15 @@ function UsersPage({
       {showCreate && (
         <form className="panel form-panel" onSubmit={(event) => void createUser(event)}>
           <div className="panel-heading">
-            <h2>新建用户</h2>
+            <h2>{t('users.formTitle')}</h2>
           </div>
           <div className="form-grid">
             <label>
-              用户名
+              {t('users.username')}
               <input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} required />
             </label>
             <label>
-              密码
+              {t('users.password')}
               <input
                 type="text"
                 value={form.password}
@@ -1676,65 +1899,80 @@ function UsersPage({
               />
             </label>
             <label>
-              角色
+              {t('users.role')}
               <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value as UserRole })}>
-                <option value="user">普通用户</option>
-                <option value="admin">管理员</option>
+                <option value="user">{t('users.roleUser')}</option>
+                <option value="admin">{t('users.roleAdmin')}</option>
               </select>
             </label>
           </div>
+          <small className="field-hint">{t('users.roleHint')}</small>
           <div className="form-actions">
             <button type="button" className="ghost-button" onClick={() => setShowCreate(false)}>
-              取消
+              {t('common.cancel')}
             </button>
             <button className="primary-button" type="submit">
               <Save size={16} />
-              创建
+              {t('common.create')}
             </button>
           </div>
         </form>
       )}
 
-      <section className="panel table-panel">
-        <table>
-          <thead>
-            <tr>
-              <th>用户名</th>
-              <th>角色</th>
-              <th>分配 Key 数</th>
-              <th>创建时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {users.map((u) => (
-              <tr key={u.id}>
-                <td><strong>{u.username}</strong></td>
-                <td>
-                  <span className={classNames('badge', u.role === 'admin' ? 'active' : 'neutral')}>
-                    {u.role === 'admin' ? '管理员' : '普通用户'}
-                  </span>
-                </td>
-                <td>{keyCountByUser[u.id] || 0}</td>
-                <td>{fmtDate(u.createdAt)}</td>
-                <td>
-                  <div className="row-actions">
-                    <button className="ghost-button" onClick={() => resetPassword(u.id)} title="重置密码">
-                      <Lock size={14} />
-                      重置密码
-                    </button>
-                    <button className="icon-button danger" onClick={() => deleteUser(u.id)} title="删除">
-                      <Trash2 size={15} />
-                    </button>
-                  </div>
-                </td>
+      {users.length === 0 ? (
+        <section className="panel">
+          <EmptyState icon={Users} message={t('users.empty')} />
+        </section>
+      ) : (
+        <section className="panel table-panel">
+          <table>
+            <thead>
+              <tr>
+                <th>{t('users.thUsername')}</th>
+                <th>{t('users.thRole')}</th>
+                <th>{t('users.thKeys')}</th>
+                <th>{t('users.thCreated')}</th>
+                <th>{t('users.thActions')}</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
+            </thead>
+            <tbody>
+              {users.map((u) => (
+                <tr key={u.id}>
+                  <td><strong>{u.username}</strong></td>
+                  <td>
+                    <span className={classNames('badge', u.role === 'admin' ? 'active' : 'neutral')}>
+                      {u.role === 'admin' ? t('users.roleAdmin') : t('users.roleUser')}
+                    </span>
+                  </td>
+                  <td>{keyCountByUser[u.id] || 0}</td>
+                  <td>{fmt.date(u.createdAt)}</td>
+                  <td>
+                    <div className="row-actions">
+                      <button className="ghost-button" onClick={() => void resetPassword(u.id)}>
+                        <Lock size={14} />
+                        {t('users.resetPassword')}
+                      </button>
+                      <button className="icon-button danger" onClick={() => void deleteUser(u.id)} title={t('common.delete')}>
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
     </section>
   )
 }
 
-createRoot(document.getElementById('root')!).render(<App />)
+createRoot(document.getElementById('root')!).render(
+  <I18nProvider>
+    <ThemeProvider>
+      <ToastProvider>
+        <App />
+      </ToastProvider>
+    </ThemeProvider>
+  </I18nProvider>
+)
