@@ -40,7 +40,7 @@ type AuthState = {
 }
 
 type AdminPage = 'dashboard' | 'keys' | 'usage' | 'settings' | 'users'
-type UserPage = 'my-keys' | 'settings'
+type UserPage = 'my-keys' | 'usage' | 'settings'
 type Page = AdminPage | UserPage
 
 type UsageWindow = {
@@ -630,6 +630,7 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
   const [page, setPage] = useState<UserPage>('my-keys')
   const [keys, setKeys] = useState<ProxyKey[]>([])
   const [stats, setStats] = useState<any>(null)
+  const [usage, setUsage] = useState<UsageEntry[]>([])
   const [loading, setLoading] = useState(false)
   const [notice, setNotice] = useState('')
   const [passwordForm, setPasswordForm] = useState({ current: '', newPwd: '', confirm: '' })
@@ -664,12 +665,14 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
     setLoading(true)
     setNotice('')
     try {
-      const [nextKeys, nextStats] = await Promise.all([
+      const [nextKeys, nextStats, nextUsage] = await Promise.all([
         api<ProxyKey[]>('/api/user/keys'),
-        api<any>('/api/user/stats')
+        api<any>('/api/user/stats'),
+        api<UsageEntry[]>('/api/user/usage?limit=150')
       ])
       setKeys(nextKeys)
       setStats(nextStats)
+      setUsage(nextUsage)
     } catch (error) {
       setNotice(error instanceof Error ? error.message : '加载失败')
     } finally {
@@ -704,6 +707,7 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
 
   const nav = [
     { id: 'my-keys' as UserPage, label: '我的 Keys', icon: KeyRound },
+    { id: 'usage' as UserPage, label: '审计日志', icon: Activity },
     { id: 'settings' as UserPage, label: '修改密码', icon: Lock }
   ]
 
@@ -764,7 +768,11 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
         <header className="topbar">
           <div>
             <h1>{selectedTitle}</h1>
-            <p>查看你被分配的 proxy key 和额度使用情况。</p>
+            <p>
+              {page === 'usage'
+                ? '仅展示你名下 proxy key 产生的调用记录。'
+                : '查看你被分配的 proxy key 和额度使用情况。'}
+            </p>
           </div>
         </header>
 
@@ -843,6 +851,8 @@ function UserApp({ auth, onLogout }: { auth: AuthState; onLogout: () => void }) 
             )}
           </section>
         )}
+
+        {page === 'usage' && <UsagePage usage={usage} />}
 
         {page === 'settings' && (
           <form className="panel form-panel" onSubmit={changePassword} style={{ maxWidth: 480 }}>

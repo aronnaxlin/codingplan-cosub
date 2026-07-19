@@ -253,6 +253,13 @@ app.get('/api/user/stats', requireAuth, (req, res) => {
   })
 })
 
+app.get('/api/user/usage', requireAuth, (req, res) => {
+  const keyIds = new Set(store.listKeysForUser(req.user.sub).map((key) => key.id))
+  const limit = Math.min(Number(req.query.limit) || 100, 500)
+  const mine = store.recentUsage(10000).filter((item) => keyIds.has(item.keyId))
+  res.json(mine.slice(0, limit))
+})
+
 // ========== Admin routes ==========
 
 app.get('/api/admin/stats', requireAuth, requireAdmin, (_req, res) => {
