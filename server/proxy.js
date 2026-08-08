@@ -27,6 +27,201 @@ export function pickModel(body) {
   return body && typeof body === 'object' && body.model ? String(body.model) : ''
 }
 
+// Ask the upstream to append a final usage chunk to OpenAI-style streams so the
+// ledger can record REAL prompt/completion tokens instead of estimates.
+// No-op for non-streaming requests and non-OpenAI paths.
+export function ensureStreamUsage(requestBody, normalizedPath) {
+  if (!requestBody || typeof requestBody !== 'object') return
+  if (!normalizedPath.startsWith('/v1/chat/completions')) return
+  if (requestBody.stream !== true) return
+  requestBody.stream_options = { ...(requestBody.stream_options || {}), include_usage: true }
+}
+
+// Relative cost of each token class, normalised so an uncached input token is 1.
+//
+// UNVERIFIED STARTING POINT, not a measured constant. These mirror pay-as-you-go
+// API list prices (Kimi K3 bills ¥20 / ¥2 / ¥100 per MTok for cache-miss input,
+// cache-hit input and output — the same 1 / 0.1 / 5 shape Anthropic uses). What
+// a *subscription* charges against its rolling 5h/7d window is a separate
+// mechanism that the vendor does not document, and equating the two is an
+// assumption we have not yet tested.
+//
+// What IS established is that the previous scheme — summing all four classes at
+// weight 1.0 — cannot be right: across four official snapshots it implied local
+// tokens per 1% of official quota ranging from 92.6k to 985k, a 10.6x spread
+// that tracks cache-hit ratio rather than consumption.
+//
+// So treat these as a hypothesis with a known shape. The ledger stores the four
+// raw counters and applies weights at read time (see billableTokens in
+// store.js), which means the weights can be re-fitted against accumulated
+// official readings later WITHOUT losing history. Override via the
+// `tokenWeights` setting once there is enough data to measure them.
+export const DEFAULT_TOKEN_WEIGHTS = {
+  input: 1.0,
+  cacheRead: 0.1,
+  cacheCreation: 1.25,
+  output: 5.0
+}
+
+export function weighTokens(
+  { inputTokens = 0, cacheReadTokens = 0, cacheCreationTokens = 0, outputTokens = 0 } = {},
+  weights = DEFAULT_TOKEN_WEIGHTS
+) {
+  const w = { ...DEFAULT_TOKEN_WEIGHTS, ...(weights || {}) }
+  return Math.round(
+    Number(inputTokens || 0) * w.input +
+    Number(cacheReadTokens || 0) * w.cacheRead +
+    Number(cacheCreationTokens || 0) * w.cacheCreation +
+    Number(outputTokens || 0) * w.output
+  )
+}
+
+// Extract real token usage from a non-streaming JSON response body, split by
+// token class so the ledger can weigh each one.
+//
+// OpenAI: `prompt_tokens` INCLUDES cache hits; the hit count lives in
+//   `prompt_tokens_details.cached_tokens`, so uncached = prompt - cached.
+//   Nearly all Kimi coding traffic takes this path — reading only the Anthropic
+//   field names here is what previously collapsed the cache split entirely.
+// Anthropic: `input_tokens` EXCLUDES cache reads/creation, which arrive as
+//   separate counters.
+//
+// `totalTokens` stays the raw unweighted sum for reporting continuity. No
+// weighted figure is produced here on purpose: weights are a working hypothesis,
+// so they are applied at read time against the stored counters rather than being
+// frozen into each ledger row.
+export function extractJsonUsage(usage) {
+  if (!usage || typeof usage !== 'object') return null
+
+  const cacheCreation = Number(usage.cache_creation_input_tokens || 0)
+  let cacheRead = Number(usage.cache_read_input_tokens || 0)
+  let input
+
+  if (usage.prompt_tokens != null) {
+    const details = usage.prompt_tokens_details || usage.promptTokensDetails || {}
+    const cachedFromDetails = Number(details.cached_tokens ?? details.cachedTokens ?? 0)
+    if (cachedFromDetails > 0) cacheRead = cachedFromDetails
+    // prompt_tokens is the grand total on this dialect; carve the cached part out
+    // instead of double-counting it.
+    input = Math.max(0, Number(usage.prompt_tokens) - cacheRead - cacheCreation)
+  } else if (usage.input_tokens != null) {
+    input = Number(usage.input_tokens)
+  } else {
+    input = 0
+  }
+
+  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? 0)
+  const rawTotal = input + cacheRead + cacheCreation + output
+  const total = Number(usage.total_tokens || 0) || rawTotal
+  if (rawTotal <= 0 && total <= 0) return null
+
+  return {
+    inputTokens: input,
+    cacheReadTokens: cacheRead,
+    cacheCreationTokens: cacheCreation,
+    outputTokens: output,
+    totalTokens: total
+  }
+}
+
+// Incremental SSE parser for streaming responses. Kimi coding traffic is almost
+// entirely SSE; without this the ledger only records estimated input tokens and
+// zero output, which corrupts the quota inference denominator.
+//
+// Captures, in priority order:
+//   1. OpenAI final-chunk `usage` (requires include_usage — see ensureStreamUsage)
+//   2. Anthropic `message_start` (input, incl. cache tokens) / `message_delta` (output, cumulative)
+//   3. Streamed completion text length -> chars/4 fallback output estimate
+export function createSseUsageParser() {
+  let buffer = ''
+  let promptTokens = null
+  let cacheReadTokens = 0
+  let cacheCreationTokens = 0
+  let completionTokens = null
+  let totalTokens = null
+  let completionChars = 0
+  let errorCode = ''
+
+  const handlePayload = (payload) => {
+    let parsed
+    try { parsed = JSON.parse(payload) } catch { return }
+
+    if (parsed.error) {
+      errorCode = parsed.error.code || parsed.error.type || parsed.error.message || errorCode
+    }
+
+    // OpenAI: final chunk with usage (choices empty). Last write wins.
+    const usage = extractJsonUsage(parsed.usage)
+    if (usage) {
+      if (parsed.usage.prompt_tokens != null || parsed.usage.input_tokens != null) {
+        promptTokens = usage.inputTokens
+        cacheReadTokens = usage.cacheReadTokens
+        cacheCreationTokens = usage.cacheCreationTokens
+      }
+      if (parsed.usage.completion_tokens != null || parsed.usage.output_tokens != null) completionTokens = usage.outputTokens
+      if (parsed.usage.total_tokens != null) totalTokens = usage.totalTokens
+    }
+
+    // Anthropic: message_start carries input usage (incl. cache), message_delta
+    // carries cumulative output_tokens.
+    if (parsed.type === 'message_start') {
+      const startUsage = extractJsonUsage(parsed.message && parsed.message.usage)
+      if (startUsage) {
+        promptTokens = startUsage.inputTokens
+        cacheReadTokens = startUsage.cacheReadTokens
+        cacheCreationTokens = startUsage.cacheCreationTokens
+      }
+    }
+    if (parsed.type === 'message_delta' && parsed.usage && parsed.usage.output_tokens != null) {
+      completionTokens = Math.max(completionTokens || 0, Number(parsed.usage.output_tokens))
+    }
+
+    // Completion text length for the fallback estimate.
+    if (Array.isArray(parsed.choices)) {
+      for (const choice of parsed.choices) {
+        const content = choice && choice.delta && choice.delta.content
+        if (typeof content === 'string') completionChars += content.length
+      }
+    }
+    if (parsed.type === 'content_block_delta' && parsed.delta && parsed.delta.type === 'text_delta' && typeof parsed.delta.text === 'string') {
+      completionChars += parsed.delta.text.length
+    }
+  }
+
+  return {
+    feed(chunk) {
+      buffer += Buffer.from(chunk).toString('utf8')
+      let idx
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim()
+        buffer = buffer.slice(idx + 1)
+        if (!line.startsWith('data:')) continue
+        const payload = line.slice(5).trim()
+        if (!payload || payload === '[DONE]') continue
+        handlePayload(payload)
+      }
+    },
+    // Returns null when the stream carried no usage and no completion text
+    // (e.g. an upstream error frame), so callers can fall back cleanly.
+    result() {
+      if (promptTokens == null && completionTokens == null && completionChars === 0) {
+        return { usage: null, errorCode }
+      }
+      const output = completionTokens != null ? completionTokens : Math.ceil(completionChars / 4)
+      const rawTotal = (promptTokens || 0) + cacheReadTokens + cacheCreationTokens + output
+      const usage = {
+        inputTokens: promptTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+        outputTokens: output,
+        totalTokens: totalTokens != null ? totalTokens : (promptTokens != null ? rawTotal : null),
+        outputEstimated: completionTokens == null && completionChars > 0
+      }
+      return { usage, errorCode }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Moonshot Flavored JSON Schema (MFJS) sanitizer
 //

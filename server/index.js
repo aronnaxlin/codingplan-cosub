@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Store } from './store.js'
 import { ConcurrencyGate, checkRollingLimits, checkOfficialLimits } from './limits.js'
-import { buildForwardHeaders, estimateTokens, extractBearer, pickModel, pipeUpstreamResponse, sanitizeMessages, sanitizeSchema, upstreamUrl } from './proxy.js'
+import { buildForwardHeaders, createSseUsageParser, ensureStreamUsage, estimateTokens, extractBearer, extractJsonUsage, pickModel, pipeUpstreamResponse, sanitizeMessages, sanitizeSchema, upstreamUrl } from './proxy.js'
 import { fetchOfficialUsage } from './officialUsage.js'
 import { hashPassword, verifyPassword, createToken, requireAuth, requireAdmin } from './auth.js'
 
@@ -415,6 +415,8 @@ app.all('/v1/*', async (req, res) => {
   let status = 500
   let model = ''
   let inputTokens = 0
+  let cacheReadTokens = 0
+  let cacheCreationTokens = 0
   let outputTokens = 0
   let totalTokens = 0
   let errorCode = ''
@@ -432,6 +434,7 @@ app.all('/v1/*', async (req, res) => {
       requestBody = JSON.parse(requestText)
       model = pickModel(requestBody)
       inputTokens = estimateTokens(requestBody)
+      ensureStreamUsage(requestBody, normalizedPath)
       // The Anthropic-compatible endpoint may not recognize the provider-native model alias.
       // Only apply this mapping for the Anthropic /v1/messages path; the OpenAI
       // /v1/chat/completions endpoint may expect the native model alias.
@@ -566,7 +569,9 @@ app.all('/v1/*', async (req, res) => {
     })
     status = upstreamResponse.status
     const contentType = upstreamResponse.headers.get('content-type') || ''
+    const sseParser = contentType.includes('text/event-stream') ? createSseUsageParser() : null
     await pipeUpstreamResponse(upstreamResponse, res, (chunk) => {
+      if (sseParser) sseParser.feed(chunk)
       if (contentType.includes('json') && responseChunks.reduce((sum, item) => sum + item.length, 0) < 2_000_000) {
         responseChunks.push(Buffer.from(chunk))
       }
@@ -578,18 +583,34 @@ app.all('/v1/*', async (req, res) => {
         responseBodyText = Buffer.concat(responseChunks).toString('utf8')
         const parsed = JSON.parse(responseBodyText)
         console.log('[upstream]', req.path, status, JSON.stringify(parsed).slice(0, 800))
-        if (parsed.usage) {
-          inputTokens = Number(parsed.usage.prompt_tokens || parsed.usage.input_tokens || inputTokens || 0)
-          outputTokens = Number(parsed.usage.completion_tokens || parsed.usage.output_tokens || 0)
-          totalTokens = Number(parsed.usage.total_tokens || inputTokens + outputTokens)
+        const usage = extractJsonUsage(parsed.usage)
+        if (usage) {
+          if (usage.inputTokens > 0) inputTokens = usage.inputTokens
+          cacheReadTokens = usage.cacheReadTokens
+          cacheCreationTokens = usage.cacheCreationTokens
+          outputTokens = usage.outputTokens
+          totalTokens = usage.totalTokens || inputTokens + outputTokens
         }
         if (parsed.error) errorCode = parsed.error.code || parsed.error.type || parsed.error.message || ''
       } catch {
         totalTokens = inputTokens
       }
+    } else if (sseParser) {
+      const { usage: sseUsage, errorCode: sseError } = sseParser.result()
+      if (sseUsage) {
+        if (sseUsage.inputTokens != null) inputTokens = sseUsage.inputTokens
+        cacheReadTokens = sseUsage.cacheReadTokens
+        cacheCreationTokens = sseUsage.cacheCreationTokens
+        outputTokens = sseUsage.outputTokens
+        totalTokens = sseUsage.totalTokens != null ? sseUsage.totalTokens : inputTokens + outputTokens
+      } else {
+        totalTokens = inputTokens
+      }
+      if (sseError) errorCode = sseError
     } else {
       totalTokens = inputTokens
     }
+
 
     // Passive probe: trigger official usage refresh on upstream 429
     if (status === 429) {
@@ -610,6 +631,8 @@ app.all('/v1/*', async (req, res) => {
       status,
       latencyMs: Date.now() - started,
       inputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
       outputTokens,
       totalTokens: totalTokens || inputTokens,
       userAgent,
