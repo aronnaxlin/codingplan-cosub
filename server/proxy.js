@@ -27,6 +27,117 @@ export function pickModel(body) {
   return body && typeof body === 'object' && body.model ? String(body.model) : ''
 }
 
+// Ask the upstream to append a final usage chunk to OpenAI-style streams so the
+// ledger can record REAL prompt/completion tokens instead of estimates.
+// No-op for non-streaming requests and non-OpenAI paths.
+export function ensureStreamUsage(requestBody, normalizedPath) {
+  if (!requestBody || typeof requestBody !== 'object') return
+  if (!normalizedPath.startsWith('/v1/chat/completions')) return
+  if (requestBody.stream !== true) return
+  requestBody.stream_options = { ...(requestBody.stream_options || {}), include_usage: true }
+}
+
+// Extract real token usage from a non-streaming JSON response body.
+// OpenAI: prompt_tokens already includes cached tokens.
+// Anthropic: input_tokens EXCLUDES cache reads/creation — add them so the
+// ledger matches what the upstream actually bills.
+export function extractJsonUsage(usage) {
+  if (!usage || typeof usage !== 'object') return null
+  const cacheInput = Number(usage.cache_read_input_tokens || 0) + Number(usage.cache_creation_input_tokens || 0)
+  const input = usage.prompt_tokens != null
+    ? Number(usage.prompt_tokens)
+    : (usage.input_tokens != null ? Number(usage.input_tokens) + cacheInput : 0)
+  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? 0)
+  const total = Number(usage.total_tokens || 0) || input + output
+  if (input <= 0 && output <= 0 && total <= 0) return null
+  return { inputTokens: input, outputTokens: output, totalTokens: total }
+}
+
+// Incremental SSE parser for streaming responses. Kimi coding traffic is almost
+// entirely SSE; without this the ledger only records estimated input tokens and
+// zero output, which corrupts the quota inference denominator.
+//
+// Captures, in priority order:
+//   1. OpenAI final-chunk `usage` (requires include_usage — see ensureStreamUsage)
+//   2. Anthropic `message_start` (input, incl. cache tokens) / `message_delta` (output, cumulative)
+//   3. Streamed completion text length -> chars/4 fallback output estimate
+export function createSseUsageParser() {
+  let buffer = ''
+  let promptTokens = null
+  let completionTokens = null
+  let totalTokens = null
+  let completionChars = 0
+  let errorCode = ''
+
+  const handlePayload = (payload) => {
+    let parsed
+    try { parsed = JSON.parse(payload) } catch { return }
+
+    if (parsed.error) {
+      errorCode = parsed.error.code || parsed.error.type || parsed.error.message || errorCode
+    }
+
+    // OpenAI: final chunk with usage (choices empty). Last write wins.
+    const usage = extractJsonUsage(parsed.usage)
+    if (usage) {
+      if (parsed.usage.prompt_tokens != null || parsed.usage.input_tokens != null) promptTokens = usage.inputTokens
+      if (parsed.usage.completion_tokens != null || parsed.usage.output_tokens != null) completionTokens = usage.outputTokens
+      if (parsed.usage.total_tokens != null) totalTokens = usage.totalTokens
+    }
+
+    // Anthropic: message_start carries input usage (incl. cache), message_delta
+    // carries cumulative output_tokens.
+    if (parsed.type === 'message_start') {
+      const startUsage = extractJsonUsage(parsed.message && parsed.message.usage)
+      if (startUsage) promptTokens = startUsage.inputTokens
+    }
+    if (parsed.type === 'message_delta' && parsed.usage && parsed.usage.output_tokens != null) {
+      completionTokens = Math.max(completionTokens || 0, Number(parsed.usage.output_tokens))
+    }
+
+    // Completion text length for the fallback estimate.
+    if (Array.isArray(parsed.choices)) {
+      for (const choice of parsed.choices) {
+        const content = choice && choice.delta && choice.delta.content
+        if (typeof content === 'string') completionChars += content.length
+      }
+    }
+    if (parsed.type === 'content_block_delta' && parsed.delta && parsed.delta.type === 'text_delta' && typeof parsed.delta.text === 'string') {
+      completionChars += parsed.delta.text.length
+    }
+  }
+
+  return {
+    feed(chunk) {
+      buffer += Buffer.from(chunk).toString('utf8')
+      let idx
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim()
+        buffer = buffer.slice(idx + 1)
+        if (!line.startsWith('data:')) continue
+        const payload = line.slice(5).trim()
+        if (!payload || payload === '[DONE]') continue
+        handlePayload(payload)
+      }
+    },
+    // Returns null when the stream carried no usage and no completion text
+    // (e.g. an upstream error frame), so callers can fall back cleanly.
+    result() {
+      if (promptTokens == null && completionTokens == null && completionChars === 0) {
+        return { usage: null, errorCode }
+      }
+      const output = completionTokens != null ? completionTokens : Math.ceil(completionChars / 4)
+      const usage = {
+        inputTokens: promptTokens,
+        outputTokens: output,
+        totalTokens: totalTokens != null ? totalTokens : (promptTokens != null ? promptTokens + output : null),
+        outputEstimated: completionTokens == null && completionChars > 0
+      }
+      return { usage, errorCode }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Moonshot Flavored JSON Schema (MFJS) sanitizer
 //

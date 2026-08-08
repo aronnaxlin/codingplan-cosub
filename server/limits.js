@@ -78,7 +78,7 @@ export function checkOfficialLimits(store, key) {
   const now = Date.now()
   const fetchedAt = official.fetchedAt ? new Date(official.fetchedAt).getTime() : 0
   const ageMs = now - fetchedAt
-  const maxStaleMs = 30 * 60 * 1000 // 30 minutes — beyond this, data is too stale to trust
+  const maxStaleMs = 45 * 60 * 1000 // 45 minutes — must exceed the 30m refresh interval, else the official-exhausted gate flaps open at the end of every poll cycle
 
   if (ageMs > maxStaleMs) {
     return { ok: true, source: 'stale_data', staleMs: ageMs }

@@ -35,7 +35,7 @@ export class Store {
         globalConcurrencyLimit: Number(process.env.GLOBAL_CONCURRENCY_LIMIT || 2),
         keepUsageDays: 45,
         quotaCheckEnabled: false,
-        quotaCheckIntervalMinutes: 0,
+        quotaCheckIntervalMinutes: 30,
         quotaCheckOn429: true,
         quotaCheckUserAgent: readEnv('CODING_PLAN_QUOTA_USER_AGENT', 'QUOTA_USER_AGENT') || DEFAULT_QUOTA_USER_AGENT,
         mfjsSanitizeEnabled: false,
@@ -403,7 +403,10 @@ export class Store {
         userPoolScale = officialWindow.quotaInference.userPoolScale ?? 1
         confidence = officialWindow.quotaInference.confidence || 0
         const myPct = Math.max(0, Number(key.quotaPercent || 0)) / 100
-        tokenDynamicLimit = Math.max(1, Math.floor(effectiveTotal * myPct * userPoolScale))
+        const pool = officialWindow.quotaInference.userPoolTokens != null
+          ? Number(officialWindow.quotaInference.userPoolTokens)
+          : Math.round(effectiveTotal * userPoolScale)
+        tokenDynamicLimit = Math.max(1, Math.floor(pool * myPct))
       } else if (officialWindow?.inferredTotal != null && officialWindow.inferredTotal > 0) {
         inferredTotal = officialWindow.inferredTotal
         const myPct = Math.max(0, Number(key.quotaPercent || 0)) / 100
@@ -423,6 +426,7 @@ export class Store {
         externalUsageTokens,
         reserveAbsorbedTokens,
         userPoolScale,
+        userPoolTokens: officialWindow?.quotaInference?.userPoolTokens ?? null,
         confidence
       }
     }
@@ -465,32 +469,39 @@ export class Store {
     const inferredTotal = localUsedTokens > 0 ? localUsedTokens / usedFraction : null
 
     if (baseLimit <= 0 && inferredTotal) {
+      const pool = Math.max(1, Math.round(inferredTotal))
       return {
         inferredTotal: Math.round(inferredTotal),
-        effectiveTotal: Math.max(1, Math.round(inferredTotal)),
+        effectiveTotal: pool,
         localUsedTokens,
         officialUsedPercent: usedFraction * 100,
         externalUsageTokens: 0,
         reserveAbsorbedTokens: 0,
         userPoolScale: 1,
+        userPoolTokens: pool,
         confidence: 1,
         mode: 'official_inferred'
       }
     }
 
     const minPlausible = baseLimit * 0.5
-    const maxPlausible = baseLimit * 4.0
+    const maxPlausible = baseLimit * 1.5
     const inferredIsPlausible = inferredTotal !== null && inferredTotal >= minPlausible && inferredTotal <= maxPlausible
 
     if (inferredIsPlausible) {
+      // Ceiling: inference may only SHRINK the pool below the preset, never
+      // grow it. A noisy/lagging official percent can inflate inferredTotal;
+      // trusting that is what let caps float upward under heavy burn.
+      const pool = Math.max(1, Math.min(Math.round(inferredTotal), baseLimit))
       return {
         inferredTotal: Math.round(inferredTotal),
-        effectiveTotal: Math.max(1, Math.round(inferredTotal)),
+        effectiveTotal: pool,
         localUsedTokens,
         officialUsedPercent: usedFraction * 100,
         externalUsageTokens: 0,
         reserveAbsorbedTokens: 0,
         userPoolScale: 1,
+        userPoolTokens: pool,
         confidence: 1,
         mode: 'official_inferred'
       }
@@ -512,8 +523,29 @@ export class Store {
       externalUsageTokens: Math.round(externalUsageTokens),
       reserveAbsorbedTokens: Math.round(reserveAbsorbedTokens),
       userPoolScale,
+      userPoolTokens: Math.max(1, Math.round(baseLimit * userPoolScale)),
       confidence: 0,
       mode: externalUsageTokens > 0 ? 'preset_with_external_drain' : 'preset'
+    }
+  }
+
+  // Downward ratchet: within one official cycle (identified by resetTime) the
+  // user pool may only SHRINK, never grow. Heavy local usage combined with a
+  // lagging official percent otherwise keeps raising inferredTotal between
+  // refreshes — a self-inflating cap that lets one member overshoot their share.
+  applyCycleRatchet(windowName, officialWindow, inference) {
+    if (!inference || inference.userPoolTokens == null) return
+    const previousWindow = this.officialWindowForName(this.data.officialUsage, windowName)
+    const previousInference = previousWindow?.quotaInference
+    if (!previousInference) return
+    if (!previousWindow?.resetTime || previousWindow.resetTime !== officialWindow.resetTime) return
+    const previousPool = previousInference.userPoolTokens != null
+      ? Number(previousInference.userPoolTokens)
+      : Math.round(Number(previousInference.effectiveTotal || 0) * Number(previousInference.userPoolScale ?? 1))
+    if (previousPool > 0 && inference.userPoolTokens > previousPool) {
+      inference.userPoolTokensRaw = inference.userPoolTokens
+      inference.userPoolTokens = previousPool
+      inference.ratcheted = true
     }
   }
 
@@ -580,6 +612,7 @@ export class Store {
         const officialWindow = this.officialWindowForName(result, windowName)
         const inference = this.buildQuotaInference(windowName, officialWindow, result)
         if (officialWindow && inference) {
+          this.applyCycleRatchet(windowName, officialWindow, inference)
           officialWindow.quotaInference = inference
           officialWindow.inferredTotal = inference.effectiveTotal
         }
