@@ -48,7 +48,12 @@ export function checkRollingLimits(store, key, projectedTokens = 0) {
   const dynamicLimits = store.dynamicLimitsForKey(key.id, store.data.officialUsage)
   const fiveHourTokenLimit = dynamicLimits?.fiveHours?.tokenDynamicLimit || limits.fiveHours.tokens
   const weeklyTokenLimit = dynamicLimits?.week?.tokenDynamicLimit || limits.week.tokens
-  const tokenProjection = Math.max(0, Number(projectedTokens || 0))
+  // `projectedTokens` is a pre-flight estimate of the request body, counted raw
+  // because the cache split is only known once the upstream answers. Budgets are
+  // weighted, so scale it the way an all-cache-read prompt would land — agent
+  // traffic is overwhelmingly cache reads, and charging the estimate at full
+  // input weight would reserve roughly ten times the space the call will use.
+  const tokenProjection = Math.max(0, Number(projectedTokens || 0)) * store.tokenWeights().cacheRead
   // Request counts are still recorded in `stats` for reporting, but they are NOT
   // used as a limiting condition. Only reaching the token total triggers a 429.
   const checks = [

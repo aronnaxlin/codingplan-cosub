@@ -37,20 +37,91 @@ export function ensureStreamUsage(requestBody, normalizedPath) {
   requestBody.stream_options = { ...(requestBody.stream_options || {}), include_usage: true }
 }
 
-// Extract real token usage from a non-streaming JSON response body.
-// OpenAI: prompt_tokens already includes cached tokens.
-// Anthropic: input_tokens EXCLUDES cache reads/creation — add them so the
-// ledger matches what the upstream actually bills.
+// Relative cost of each token class, normalised so an uncached input token is 1.
+//
+// UNVERIFIED STARTING POINT, not a measured constant. These mirror pay-as-you-go
+// API list prices (Kimi K3 bills ¥20 / ¥2 / ¥100 per MTok for cache-miss input,
+// cache-hit input and output — the same 1 / 0.1 / 5 shape Anthropic uses). What
+// a *subscription* charges against its rolling 5h/7d window is a separate
+// mechanism that the vendor does not document, and equating the two is an
+// assumption we have not yet tested.
+//
+// What IS established is that the previous scheme — summing all four classes at
+// weight 1.0 — cannot be right: across four official snapshots it implied local
+// tokens per 1% of official quota ranging from 92.6k to 985k, a 10.6x spread
+// that tracks cache-hit ratio rather than consumption.
+//
+// So treat these as a hypothesis with a known shape. The ledger stores the four
+// raw counters and applies weights at read time (see billableTokens in
+// store.js), which means the weights can be re-fitted against accumulated
+// official readings later WITHOUT losing history. Override via the
+// `tokenWeights` setting once there is enough data to measure them.
+export const DEFAULT_TOKEN_WEIGHTS = {
+  input: 1.0,
+  cacheRead: 0.1,
+  cacheCreation: 1.25,
+  output: 5.0
+}
+
+export function weighTokens(
+  { inputTokens = 0, cacheReadTokens = 0, cacheCreationTokens = 0, outputTokens = 0 } = {},
+  weights = DEFAULT_TOKEN_WEIGHTS
+) {
+  const w = { ...DEFAULT_TOKEN_WEIGHTS, ...(weights || {}) }
+  return Math.round(
+    Number(inputTokens || 0) * w.input +
+    Number(cacheReadTokens || 0) * w.cacheRead +
+    Number(cacheCreationTokens || 0) * w.cacheCreation +
+    Number(outputTokens || 0) * w.output
+  )
+}
+
+// Extract real token usage from a non-streaming JSON response body, split by
+// token class so the ledger can weigh each one.
+//
+// OpenAI: `prompt_tokens` INCLUDES cache hits; the hit count lives in
+//   `prompt_tokens_details.cached_tokens`, so uncached = prompt - cached.
+//   Nearly all Kimi coding traffic takes this path — reading only the Anthropic
+//   field names here is what previously collapsed the cache split entirely.
+// Anthropic: `input_tokens` EXCLUDES cache reads/creation, which arrive as
+//   separate counters.
+//
+// `totalTokens` stays the raw unweighted sum for reporting continuity. No
+// weighted figure is produced here on purpose: weights are a working hypothesis,
+// so they are applied at read time against the stored counters rather than being
+// frozen into each ledger row.
 export function extractJsonUsage(usage) {
   if (!usage || typeof usage !== 'object') return null
-  const cacheInput = Number(usage.cache_read_input_tokens || 0) + Number(usage.cache_creation_input_tokens || 0)
-  const input = usage.prompt_tokens != null
-    ? Number(usage.prompt_tokens)
-    : (usage.input_tokens != null ? Number(usage.input_tokens) + cacheInput : 0)
+
+  const cacheCreation = Number(usage.cache_creation_input_tokens || 0)
+  let cacheRead = Number(usage.cache_read_input_tokens || 0)
+  let input
+
+  if (usage.prompt_tokens != null) {
+    const details = usage.prompt_tokens_details || usage.promptTokensDetails || {}
+    const cachedFromDetails = Number(details.cached_tokens ?? details.cachedTokens ?? 0)
+    if (cachedFromDetails > 0) cacheRead = cachedFromDetails
+    // prompt_tokens is the grand total on this dialect; carve the cached part out
+    // instead of double-counting it.
+    input = Math.max(0, Number(usage.prompt_tokens) - cacheRead - cacheCreation)
+  } else if (usage.input_tokens != null) {
+    input = Number(usage.input_tokens)
+  } else {
+    input = 0
+  }
+
   const output = Number(usage.completion_tokens ?? usage.output_tokens ?? 0)
-  const total = Number(usage.total_tokens || 0) || input + output
-  if (input <= 0 && output <= 0 && total <= 0) return null
-  return { inputTokens: input, outputTokens: output, totalTokens: total }
+  const rawTotal = input + cacheRead + cacheCreation + output
+  const total = Number(usage.total_tokens || 0) || rawTotal
+  if (rawTotal <= 0 && total <= 0) return null
+
+  return {
+    inputTokens: input,
+    cacheReadTokens: cacheRead,
+    cacheCreationTokens: cacheCreation,
+    outputTokens: output,
+    totalTokens: total
+  }
 }
 
 // Incremental SSE parser for streaming responses. Kimi coding traffic is almost
@@ -64,6 +135,8 @@ export function extractJsonUsage(usage) {
 export function createSseUsageParser() {
   let buffer = ''
   let promptTokens = null
+  let cacheReadTokens = 0
+  let cacheCreationTokens = 0
   let completionTokens = null
   let totalTokens = null
   let completionChars = 0
@@ -80,7 +153,11 @@ export function createSseUsageParser() {
     // OpenAI: final chunk with usage (choices empty). Last write wins.
     const usage = extractJsonUsage(parsed.usage)
     if (usage) {
-      if (parsed.usage.prompt_tokens != null || parsed.usage.input_tokens != null) promptTokens = usage.inputTokens
+      if (parsed.usage.prompt_tokens != null || parsed.usage.input_tokens != null) {
+        promptTokens = usage.inputTokens
+        cacheReadTokens = usage.cacheReadTokens
+        cacheCreationTokens = usage.cacheCreationTokens
+      }
       if (parsed.usage.completion_tokens != null || parsed.usage.output_tokens != null) completionTokens = usage.outputTokens
       if (parsed.usage.total_tokens != null) totalTokens = usage.totalTokens
     }
@@ -89,7 +166,11 @@ export function createSseUsageParser() {
     // carries cumulative output_tokens.
     if (parsed.type === 'message_start') {
       const startUsage = extractJsonUsage(parsed.message && parsed.message.usage)
-      if (startUsage) promptTokens = startUsage.inputTokens
+      if (startUsage) {
+        promptTokens = startUsage.inputTokens
+        cacheReadTokens = startUsage.cacheReadTokens
+        cacheCreationTokens = startUsage.cacheCreationTokens
+      }
     }
     if (parsed.type === 'message_delta' && parsed.usage && parsed.usage.output_tokens != null) {
       completionTokens = Math.max(completionTokens || 0, Number(parsed.usage.output_tokens))
@@ -127,10 +208,13 @@ export function createSseUsageParser() {
         return { usage: null, errorCode }
       }
       const output = completionTokens != null ? completionTokens : Math.ceil(completionChars / 4)
+      const rawTotal = (promptTokens || 0) + cacheReadTokens + cacheCreationTokens + output
       const usage = {
         inputTokens: promptTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
         outputTokens: output,
-        totalTokens: totalTokens != null ? totalTokens : (promptTokens != null ? promptTokens + output : null),
+        totalTokens: totalTokens != null ? totalTokens : (promptTokens != null ? rawTotal : null),
         outputEstimated: completionTokens == null && completionChars > 0
       }
       return { usage, errorCode }

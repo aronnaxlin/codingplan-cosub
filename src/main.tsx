@@ -202,20 +202,28 @@ const defaultKeyForm = {
   assignedToUserId: ''
 }
 
+// Token pools are WEIGHTED (uncached input 1x, cache read 0.1x, cache creation
+// 1.25x, output 5x) — see TOKEN_WEIGHTS in server/proxy.js. The community
+// Allegretto estimates these derive from (65M / 357M) were raw summed tokens, so
+// they are divided by the ~5x inflation that raw summing applies to cache-heavy
+// agent traffic. Allegretto's 5h figure is additionally corrected upward: this
+// relay has served a 103.5M-raw cycle without a single upstream refusal, which
+// the old 65M cap contradicted. Treat all four as starting points and let the
+// official-usage inference tighten them.
 const quotaPresets = {
   andante: {
     label: 'Code Andante',
     totalFiveHourRequestLimit: 359,
     totalWeeklyRequestLimit: 639,
-    totalFiveHourTokenLimit: 15000000,
-    totalWeeklyTokenLimit: 21000000
+    totalFiveHourTokenLimit: 3000000,
+    totalWeeklyTokenLimit: 4200000
   },
   allegretto: {
     label: 'Code Allegretto',
     totalFiveHourRequestLimit: 1307,
     totalWeeklyRequestLimit: 9073,
-    totalFiveHourTokenLimit: 65000000,
-    totalWeeklyTokenLimit: 357000000
+    totalFiveHourTokenLimit: 25000000,
+    totalWeeklyTokenLimit: 120000000
   }
 } as const
 

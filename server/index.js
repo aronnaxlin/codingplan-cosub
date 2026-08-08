@@ -415,6 +415,8 @@ app.all('/v1/*', async (req, res) => {
   let status = 500
   let model = ''
   let inputTokens = 0
+  let cacheReadTokens = 0
+  let cacheCreationTokens = 0
   let outputTokens = 0
   let totalTokens = 0
   let errorCode = ''
@@ -584,6 +586,8 @@ app.all('/v1/*', async (req, res) => {
         const usage = extractJsonUsage(parsed.usage)
         if (usage) {
           if (usage.inputTokens > 0) inputTokens = usage.inputTokens
+          cacheReadTokens = usage.cacheReadTokens
+          cacheCreationTokens = usage.cacheCreationTokens
           outputTokens = usage.outputTokens
           totalTokens = usage.totalTokens || inputTokens + outputTokens
         }
@@ -595,6 +599,8 @@ app.all('/v1/*', async (req, res) => {
       const { usage: sseUsage, errorCode: sseError } = sseParser.result()
       if (sseUsage) {
         if (sseUsage.inputTokens != null) inputTokens = sseUsage.inputTokens
+        cacheReadTokens = sseUsage.cacheReadTokens
+        cacheCreationTokens = sseUsage.cacheCreationTokens
         outputTokens = sseUsage.outputTokens
         totalTokens = sseUsage.totalTokens != null ? sseUsage.totalTokens : inputTokens + outputTokens
       } else {
@@ -604,6 +610,7 @@ app.all('/v1/*', async (req, res) => {
     } else {
       totalTokens = inputTokens
     }
+
 
     // Passive probe: trigger official usage refresh on upstream 429
     if (status === 429) {
@@ -624,6 +631,8 @@ app.all('/v1/*', async (req, res) => {
       status,
       latencyMs: Date.now() - started,
       inputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
       outputTokens,
       totalTokens: totalTokens || inputTokens,
       userAgent,

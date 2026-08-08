@@ -158,9 +158,9 @@ const dict: Record<string, { zh: string; en: string }> = {
 
   // ---------- quota lines ----------
   'quota.req5h': { zh: '5 小时请求', en: 'Requests · 5h' },
-  'quota.tok5h': { zh: '5 小时 Tokens', en: 'Tokens · 5h' },
+  'quota.tok5h': { zh: '5 小时加权 Tokens', en: 'Weighted tokens · 5h' },
   'quota.req7d': { zh: '7 天请求', en: 'Requests · 7d' },
-  'quota.tok7d': { zh: '7 天 Tokens', en: 'Tokens · 7d' },
+  'quota.tok7d': { zh: '7 天加权 Tokens', en: 'Weighted tokens · 7d' },
   'quota.remaining': { zh: '剩余 {n}', en: '{n} left' },
   'quota.inferred': { zh: '推算总量 {n}', en: 'est. pool {n}' },
   'quota.share': { zh: '占总池 {n}%', en: '{n}% of pool' },
@@ -335,8 +335,8 @@ const dict: Record<string, { zh: string; en: string }> = {
   'set.applyAllDone': { zh: '已应用到所有密钥。', en: 'Applied to all keys.' },
   'set.sync': { zh: '同步策略', en: 'Sync strategy' },
   'set.syncHint': {
-    zh: '官方百分比只用来动态估算 token 总池；你在下面设定的请求上限始终是硬限制。',
-    en: 'Official percentages only estimate the token pool — the request limits below are always hard caps.'
+    zh: '官方百分比只用来动态估算 token 总池；你在下面设定的请求上限始终是硬限制。Token 按成本加权计数：未命中输入 1x、缓存命中 0.1x、缓存写入 1.25x、输出 5x。',
+    en: 'Official percentages only estimate the token pool — the request limits below are always hard caps. Tokens are counted by cost weight: uncached input 1x, cache read 0.1x, cache write 1.25x, output 5x.'
   },
   'set.extWeight': { zh: '外部消耗权重（0–1）', en: 'External usage weight (0–1)' },
   'set.extWeightHint': {
@@ -347,9 +347,9 @@ const dict: Record<string, { zh: string; en: string }> = {
   'set.poolHint': { zh: '每把密钥的硬上限 = 总额度 × 占比。', en: "Each key's hard cap = pool × share." },
   'set.preset': { zh: '套餐预设', en: 'Plan presets' },
   'set.req5h': { zh: '5 小时总请求', en: 'Total requests · 5h' },
-  'set.tok5h': { zh: '5 小时总 Tokens', en: 'Total tokens · 5h' },
+  'set.tok5h': { zh: '5 小时总加权 Tokens', en: 'Total weighted tokens · 5h' },
   'set.req7d': { zh: '7 天总请求', en: 'Total requests · 7d' },
-  'set.tok7d': { zh: '7 天总 Tokens', en: 'Total tokens · 7d' },
+  'set.tok7d': { zh: '7 天总加权 Tokens', en: 'Total weighted tokens · 7d' },
   'set.save': { zh: '保存设置', en: 'Save settings' },
   'set.saved': { zh: '设置已保存。', en: 'Settings saved.' },
   'set.endpoint': { zh: '客户端接入', en: 'Client setup' },

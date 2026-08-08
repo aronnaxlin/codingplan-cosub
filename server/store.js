@@ -1,15 +1,47 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { DEFAULT_TOKEN_WEIGHTS, weighTokens } from './proxy.js'
 
 const nowIso = () => new Date().toISOString()
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000
 const RESET_GRACE_MS = 60 * 1000
+// Below this share of the preset pool, local usage is too small a sample to
+// infer anything from the official percent — see buildQuotaInference.
+const INFERENCE_MIN_LOCAL_FRACTION = 0.05
 const WINDOW_DEFS = {
   fiveHours: { ms: FIVE_HOURS_MS, tokenLimitField: 'totalFiveHourTokenLimit', requestLimitField: 'totalFiveHourRequestLimit' },
   week: { ms: WEEK_MS, tokenLimitField: 'totalWeeklyTokenLimit', requestLimitField: 'totalWeeklyRequestLimit' }
 }
+// Quota is metered in weighted tokens. Weights live in settings and are applied
+// HERE, at read time, against the raw per-class counters each row stores — never
+// frozen into the row. That is deliberate: the weights are an unverified
+// hypothesis (see DEFAULT_TOKEN_WEIGHTS in proxy.js), so when enough official
+// readings accumulate to fit them properly, retuning the setting re-prices all
+// retained history instead of stranding it in an obsolete unit.
+//
+// Rows predating the cache split carry no per-class counters. Charging their raw
+// total as if it were weighted would mix units, so approximate: the recorded
+// output count is exact, and the prompt count is apportioned at an assumed
+// cache-hit ratio. Coarse, but bounded, and it only touches rows already on
+// disk — the 5h window sheds them in five hours, the 7d window in a week.
+const LEGACY_CACHE_HIT_RATIO = 0.9
+
+const billableTokens = (item, weights = DEFAULT_TOKEN_WEIGHTS) => {
+  const w = { ...DEFAULT_TOKEN_WEIGHTS, ...(weights || {}) }
+  const output = Number(item.outputTokens || 0)
+
+  if (item.cacheReadTokens != null || item.cacheCreationTokens != null) {
+    return weighTokens(item, w)
+  }
+
+  const prompt = Number(item.inputTokens || 0) || Number(item.totalTokens || 0)
+  const legacyPromptWeight =
+    (1 - LEGACY_CACHE_HIT_RATIO) * w.input + LEGACY_CACHE_HIT_RATIO * w.cacheRead
+  return Math.round(prompt * legacyPromptWeight + output * w.output)
+}
+
 const LEGACY_PREFIX = ['KI', 'MI'].join('')
 const DEFAULT_UPSTREAM_BASE_URL = `https://${['api', 'ki' + 'mi', 'com'].join('.')}/coding/v1`
 const DEFAULT_QUOTA_USER_AGENT = 'CodingPlanProxy/0.1 quota-check'
@@ -41,11 +73,22 @@ export class Store {
         mfjsSanitizeEnabled: false,
         memberCount: 2,
         reservePercent: 10,
-        externalUsageWeight: 1,
+        externalUsageWeight: 0.3,
+        tokenWeights: { ...DEFAULT_TOKEN_WEIGHTS },
         totalFiveHourRequestLimit: 1307,
         totalWeeklyRequestLimit: 9073,
-        totalFiveHourTokenLimit: 65000000,
-        totalWeeklyTokenLimit: 357000000
+        // Pools are WEIGHTED tokens (see tokenWeights above), so the community
+        // 65M/357M raw-sum estimates no longer apply as written.
+        //
+        // These are deliberately loose. The one thing measurement settles is a
+        // floor: this relay has served a 103.5M-raw 5h cycle without the upstream
+        // refusing a single request, so any cap that would have blocked that is
+        // wrong. Converting that floor into weighted units still depends on the
+        // unverified weights, so round generously — under-capping merely spends
+        // quota the plan already grants, while over-capping is the failure this
+        // change exists to fix. Tighten once the weights are fitted from data.
+        totalFiveHourTokenLimit: 25000000,
+        totalWeeklyTokenLimit: 120000000
       }
     }
     this.writeQueue = Promise.resolve()
@@ -74,6 +117,12 @@ export class Store {
     this.data.settings.memberCount = Math.max(1, Number(this.data.settings.memberCount || 2))
     this.data.settings.reservePercent = Math.max(0, Math.min(100, Number(this.data.settings.reservePercent ?? 10)))
     this.data.settings.externalUsageWeight = clamp(Number(this.data.settings.externalUsageWeight ?? 1), 0, 1)
+    this.data.settings.tokenWeights = Object.fromEntries(
+      Object.entries(DEFAULT_TOKEN_WEIGHTS).map(([name, fallback]) => {
+        const configured = Number(this.data.settings.tokenWeights?.[name])
+        return [name, Number.isFinite(configured) && configured >= 0 ? configured : fallback]
+      })
+    )
     delete this.data.settings.strictMode
     delete this.data.settings.borrowEnabled
     delete this.data.settings.borrowCapPercent
@@ -312,11 +361,16 @@ export class Store {
   usageStats(keyId, official = this.data.officialUsage) {
     const fiveHours = this.usageForKeySince(keyId, this.cutoffForWindow('fiveHours', official))
     const week = this.usageForKeySince(keyId, this.cutoffForWindow('week', official))
-    const summarize = (items) => ({
-      requests: items.length,
-      tokens: items.filter((item) => item.status < 400).reduce((sum, item) => sum + Number(item.totalTokens || 0), 0),
-      errors: items.filter((item) => item.status >= 400).length
-    })
+    const weights = this.tokenWeights()
+    const summarize = (items) => {
+      const billed = items.filter((item) => item.status < 400)
+      return {
+        requests: items.length,
+        tokens: billed.reduce((sum, item) => sum + billableTokens(item, weights), 0),
+        rawTokens: billed.reduce((sum, item) => sum + Number(item.totalTokens || 0), 0),
+        errors: items.filter((item) => item.status >= 400).length
+      }
+    }
     return { fiveHours: summarize(fiveHours), week: summarize(week) }
   }
 
@@ -445,14 +499,47 @@ export class Store {
     return null
   }
 
+  tokenWeights() {
+    return { ...DEFAULT_TOKEN_WEIGHTS, ...(this.data.settings.tokenWeights || {}) }
+  }
+
   totalLocalTokensForWindow(windowName, official) {
     const cutoff = this.cutoffForWindow(windowName, official)
+    const weights = this.tokenWeights()
     return this.data.keys.reduce((sum, key) => {
       const tokens = this.usageForKeySince(key.id, cutoff)
         .filter((item) => item.status < 400)
-        .reduce((inner, item) => inner + Number(item.totalTokens || 0), 0)
+        .reduce((inner, item) => inner + billableTokens(item, weights), 0)
       return sum + tokens
     }, 0)
+  }
+
+  // Unweighted per-class totals for a window. Stored alongside each official
+  // reading so the pile of snapshots becomes a regression dataset: given enough
+  // rows of (official percent, input, cacheRead, cacheCreation, output) the
+  // weights can be FITTED rather than assumed from published API prices. Until
+  // that fit exists the weights remain a hypothesis, so keep the inputs to it.
+  localTokenBreakdownForWindow(windowName, official) {
+    const cutoff = this.cutoffForWindow(windowName, official)
+    const totals = { input: 0, cacheRead: 0, cacheCreation: 0, output: 0, requests: 0, unsplit: 0 }
+    for (const key of this.data.keys) {
+      for (const item of this.usageForKeySince(key.id, cutoff)) {
+        if (item.status >= 400) continue
+        totals.requests += 1
+        if (item.cacheReadTokens == null && item.cacheCreationTokens == null) {
+          // Predates the split — cannot be attributed, so track it separately
+          // rather than silently polluting the fit.
+          totals.unsplit += Number(item.inputTokens || 0) || Number(item.totalTokens || 0)
+          totals.output += Number(item.outputTokens || 0)
+          continue
+        }
+        totals.input += Number(item.inputTokens || 0)
+        totals.cacheRead += Number(item.cacheReadTokens || 0)
+        totals.cacheCreation += Number(item.cacheCreationTokens || 0)
+        totals.output += Number(item.outputTokens || 0)
+      }
+    }
+    return totals
   }
 
   buildQuotaInference(windowName, officialWindow, official) {
@@ -464,6 +551,7 @@ export class Store {
     if (!usedFraction || usedFraction <= 0) return null
 
     const localUsedTokens = this.totalLocalTokensForWindow(windowName, official)
+    const localTokenBreakdown = this.localTokenBreakdownForWindow(windowName, official)
     const reserveFraction = clamp(Number(this.data.settings.reservePercent ?? 10) / 100, 0, 1)
     const externalUsageWeight = clamp(Number(this.data.settings.externalUsageWeight ?? 1), 0, 1)
     const inferredTotal = localUsedTokens > 0 ? localUsedTokens / usedFraction : null
@@ -474,6 +562,7 @@ export class Store {
         inferredTotal: Math.round(inferredTotal),
         effectiveTotal: pool,
         localUsedTokens,
+        localTokenBreakdown,
         officialUsedPercent: usedFraction * 100,
         externalUsageTokens: 0,
         reserveAbsorbedTokens: 0,
@@ -497,6 +586,7 @@ export class Store {
         inferredTotal: Math.round(inferredTotal),
         effectiveTotal: pool,
         localUsedTokens,
+        localTokenBreakdown,
         officialUsedPercent: usedFraction * 100,
         externalUsageTokens: 0,
         reserveAbsorbedTokens: 0,
@@ -504,6 +594,30 @@ export class Store {
         userPoolTokens: pool,
         confidence: 1,
         mode: 'official_inferred'
+      }
+    }
+
+    // Early in a cycle the official percent and the local ledger roll over at
+    // different moments: the reset time advances while `used` still carries the
+    // tail of the previous cycle, and the local window has already zeroed. The
+    // difference is not external consumption, but the drain branch below reads
+    // it as such and slashes everyone's pool — which the ratchet then locks in
+    // for the rest of the cycle. Ignore the inference until enough local traffic
+    // has accumulated for the comparison to mean anything.
+    const inferenceFloor = baseLimit * INFERENCE_MIN_LOCAL_FRACTION
+    if (localUsedTokens < inferenceFloor) {
+      return {
+        inferredTotal: inferredTotal === null ? null : Math.round(inferredTotal),
+        effectiveTotal: baseLimit,
+        localUsedTokens,
+        localTokenBreakdown,
+        officialUsedPercent: usedFraction * 100,
+        externalUsageTokens: 0,
+        reserveAbsorbedTokens: 0,
+        userPoolScale: 1,
+        userPoolTokens: baseLimit,
+        confidence: 0,
+        mode: 'preset_warmup'
       }
     }
 
@@ -519,6 +633,7 @@ export class Store {
       inferredTotal: inferredTotal === null ? null : Math.round(inferredTotal),
       effectiveTotal: baseLimit,
       localUsedTokens,
+      localTokenBreakdown,
       officialUsedPercent: usedFraction * 100,
       externalUsageTokens: Math.round(externalUsageTokens),
       reserveAbsorbedTokens: Math.round(reserveAbsorbedTokens),
@@ -539,6 +654,10 @@ export class Store {
     const previousInference = previousWindow?.quotaInference
     if (!previousInference) return
     if (!previousWindow?.resetTime || previousWindow.resetTime !== officialWindow.resetTime) return
+    // Only a measurement may hold the pool down. A confidence-0 reading is the
+    // preset fallback, not an observation; letting one latch would keep a whole
+    // cycle pinned to a number nothing actually measured.
+    if (!previousInference.confidence) return
     const previousPool = previousInference.userPoolTokens != null
       ? Number(previousInference.userPoolTokens)
       : Math.round(Number(previousInference.effectiveTotal || 0) * Number(previousInference.userPoolScale ?? 1))
